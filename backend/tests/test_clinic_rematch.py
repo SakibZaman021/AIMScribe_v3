@@ -305,7 +305,29 @@ async def test_a_restart_in_normal_running_is_confirmed_by_the_sweep(server):
     assert await confirm_same_visit() == []
 
 
-async def test_another_pcs_recording_of_the_visit_is_never_taken_in(server):
+async def test_the_clinics_other_pc_recording_the_visit_is_kept(server):
+    """
+    Shyampur, 29 Nov 2026: visit-2bc67e30 opened on GP-Female for 28 s (it took
+    CMED's one API 2), then on GP-Male for the 17.7-minute consultation, which
+    waited to be erased. Both PCs are the clinic's own.
+    """
+    other = dict(DEVICE, device_id="dev-2")
+    await send("patient_information", api2())
+    _, one = await mint()
+    sid1 = open_session(server)
+    await api_v2._link_grant(sid1, one["jti"], "P0012345", DEVICE)
+    _, two = await mint(device=other)
+    sid2 = open_session(server, device=other)
+    assert await api_v2._link_grant(sid2, two["jti"], "P0012345", other) == "pending"
+    assert await confirm_same_visit() == [sid2]
+    assert server.repo.sessions[sid2]["confirmation"] == "confirmed"
+    why = [a["detail"] for a in server.repo.audits if a["event_type"] == "session.confirmed"
+           and a["session_id"] == sid2]
+    assert why == [{"same_visit_as": sid1, "clinic": "HOSP003", "other_pc": True}]
+    assert await confirm_same_visit() == []                   # once
+
+
+async def test_a_pc_of_another_clinic_asking_for_the_visit_still_holds_it(server):
     other = dict(DEVICE, device_id="dev-2")
     await send("patient_information", api2())
     _, one = await mint()
@@ -314,6 +336,7 @@ async def test_another_pcs_recording_of_the_visit_is_never_taken_in(server):
     _, two = await mint(device=other)
     sid2 = open_session(server, device=other)
     await api_v2._link_grant(sid2, two["jti"], "P0012345", other)
+    server.repo.auths[two["jti"]]["hospital_id"] = "HOSP_ELSEWHERE"
     assert await confirm_same_visit() == []
     assert server.repo.sessions[sid2]["confirmation"] == "pending"
 
@@ -366,6 +389,53 @@ async def test_a_visits_other_recordings_on_postgres(dbs):
         assert sorted(await clinical.confirm_same_visit()) == sorted(sids[1:])
         for sid in sids:
             assert (await repo.get_session(sid))["confirmation"] == "confirmed"
+        assert await clinical.confirm_same_visit() == []
+    finally:
+        api_v2.ctx.repo = api_v2.ctx.clinical = None
+
+
+@postgres
+async def test_the_clinics_other_pc_on_postgres(dbs):
+    """30 Nov 2026: the other PC of the same clinic is kept; a PC of another clinic holds it."""
+    import uuid
+    import clinical
+    from datetime import datetime, timezone
+    from test_db_integration import visit as a_visit
+
+    repo = dbs.repo
+    first, second, stranger = (await enrolled_device(repo), await enrolled_device(repo),
+                               await enrolled_device(repo))
+    api_v2.ctx.repo, api_v2.ctx.clinical = repo, dbs.clinical
+    now = datetime.now(timezone.utc)
+    try:
+        async def recording(device, v, *, clinic="HOSP003", notice=None):
+            jti = uuid.uuid4().hex
+            await repo.create_authorisation(jti=jti, device_id=device["device_id"],
+                                            hospital_id=clinic, visit=v, expires_at=now)
+            sid = await a_session(repo, device)
+            await repo.link_authorisation(jti, sid)
+            if notice is not None:
+                assert await repo.claim_notice(notice, jti)
+                await repo.set_session_confirmation(sid, "confirmed", grant_jti=jti)
+            else:
+                await repo.set_session_confirmation(sid, "unconfirmed", grant_jti=jti)
+            return sid
+
+        async def visit_on(first_pc, second_pc, *, stranger_clinic=None):
+            v = a_visit(patient_id=f"P{uuid.uuid4().hex[:7]}")
+            notice = await repo.record_notice(v, hospital_id="HOSP003", clinical_record_id=1)
+            await recording(first_pc, v, notice=notice)
+            sid = await recording(second_pc, v)
+            if stranger_clinic:
+                await recording(stranger, v, clinic=stranger_clinic)
+            return sid
+
+        kept = await visit_on(first, second)
+        held = await visit_on(first, second, stranger_clinic="HOSP_ELSEWHERE")
+
+        assert await clinical.confirm_same_visit() == [kept]
+        assert (await repo.get_session(kept))["confirmation"] == "confirmed"
+        assert (await repo.get_session(held))["confirmation"] == "unconfirmed"
         assert await clinical.confirm_same_visit() == []
     finally:
         api_v2.ctx.repo = api_v2.ctx.clinical = None
@@ -426,6 +496,27 @@ async def test_an_unused_grant_on_another_pc_vouches_for_nothing(server):
     unused_grant_expires(server, taken["jti"])
     assert await confirm_same_visit() == []
     assert server.repo.sessions[sid]["confirmation"] == "pending"
+
+
+async def test_the_other_pc_is_kept_once_the_first_pcs_recording_is_confirmed(server):
+    """
+    visit-fd6dddd2, Shyampur 29 Nov 2026: CMED's message went to GP-Male's grant
+    that never became a recording; GP-Male's recording was confirmed from it,
+    and GP-Female's two recordings of the visit had no notice-holder to vouch
+    for them. The confirmed GP-Male recording is enough.
+    """
+    sid, taken = await the_31509_case(server)                 # GP-Male
+    unused_grant_expires(server, taken["jti"])
+    other = dict(DEVICE, device_id="dev-2")                   # GP-Female, same clinic
+    _, later = await mint(device=other)
+    sid2 = open_session(server, device=other)
+    await api_v2._link_grant(sid2, later["jti"], "P0012345", other)
+
+    assert await confirm_same_visit() == [sid]                # the unused grant, same PC
+    assert server.repo.sessions[sid2]["confirmation"] == "pending"
+    assert await confirm_same_visit() == [sid2]               # the next sweep: the other PC
+    assert server.repo.sessions[sid2]["confirmation"] == "confirmed"
+    assert await confirm_same_visit() == []
 
 
 async def test_a_refusal_still_keeps_the_visit_out(server, monkeypatch):

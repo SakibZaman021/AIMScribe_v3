@@ -237,25 +237,36 @@ class FakeRepo:
                 continue
             same = [a for a in self.auths.values()
                     if all(a[k] == g[k] for k in five)]
-            if any(str(a["device_id"]) != str(g["device_id"]) for a in same):
+            this_pc = str(g["device_id"])
+
+            def other_pc(a):
+                return str(a["device_id"]) != this_pc
+            # a PC of another clinic asked for the visit: a person decides
+            if any(other_pc(a) and a["hospital_id"] != g["hospital_id"] for a in same):
                 continue
+            # 30 Nov 2026: the same PC, or the clinic's other PC
+            vouch = {a["jti"]: a for a in same
+                     if a["jti"] != g["jti"]
+                     and (a["notice_id"] is not None if not other_pc(a)
+                          else a["hospital_id"] == g["hospital_id"])}
             done = [c for c in self.sessions.values()
-                    if c.get("confirmation") == "confirmed" and any(
-                        a["jti"] == c.get("grant_jti") and a["jti"] != g["jti"]
-                        and a["notice_id"] is not None for a in same)]
+                    if c.get("confirmation") == "confirmed" and c.get("grant_jti") in vouch]
             unused = [a for a in same
                       if a["jti"] != g["jti"] and a["notice_id"] is not None
+                      and not other_pc(a)
                       and a["session_id"] is None and a.get("expires_at") is not None
                       and a["expires_at"] < NOW()
                       and not any(x.get("grant_jti") == a["jti"]
                                   for x in self.sessions.values())]
             if done:
-                c = max(done, key=lambda c: c["opened_at"])
+                c = max(done, key=lambda c: (not other_pc(vouch[c["grant_jti"]]),
+                                             c["opened_at"]))
                 proof = dict(confirmed_by=c["session_id"], clinic=c["hospital_id"],
-                             notice_grant=c["grant_jti"])
+                             notice_grant=c["grant_jti"],
+                             other_pc=other_pc(vouch[c["grant_jti"]]))
             elif unused:
                 proof = dict(confirmed_by=None, clinic=unused[0]["hospital_id"],
-                             notice_grant=unused[0]["jti"])
+                             notice_grant=unused[0]["jti"], other_pc=False)
             else:
                 continue
             rows.append(dict(session_id=s["session_id"], hospital_id=s["hospital_id"],
