@@ -535,8 +535,10 @@ async def confirm_same_visit(limit: int = 500) -> List[str]:
     grant - so on 16 Nov the longest recordings of VIS-T-31492 (16 and 10
     pieces) waited to be erased while a 2-piece one was kept. CMED's message
     proves the consultation took place; the same PC recording the same five
-    fields is that consultation. Not when the patient refused it, and not
-    when another PC also asked for it (an administrator decides those).
+    fields is that consultation. So is the clinic's other PC recording them
+    (30 Nov 2026: the visit opened first on one consultation PC, then on the
+    other). Not when the patient refused it, and not when a PC of another
+    clinic also asked for it (an administrator decides those).
     Filed where the confirmed recording is.
 
     The proof may also be the PC's own grant that took CMED's message and
@@ -554,6 +556,9 @@ async def confirm_same_visit(limit: int = 500) -> List[str]:
             await repo.set_session_confirmation(row["session_id"], "confirmed")
             if row.get("confirmed_by"):
                 why = {"same_visit_as": row["confirmed_by"], "clinic": row["clinic"]}
+                if row.get("other_pc"):
+                    # 30 Nov 2026: recorded on the clinic's other PC.
+                    why["other_pc"] = True
             else:
                 # CMED's message went to this PC's grant that never became a
                 # recording (VIS-T-31509, 21 Nov 2026).

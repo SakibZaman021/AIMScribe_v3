@@ -2090,9 +2090,19 @@ class V2Repository:
         the same patient, and each start was a grant of its own. One API 2
         confirms one grant (SRS-CNF-04), so the others waited to be erased.
 
-        Same PC and the same five fields as a confirmed recording, and no other
-        PC ever asked for that visit (a contested visit waits for a person).
+        Same PC and the same five fields as a confirmed recording, and no PC of
+        another clinic ever asked for that visit (that visit waits for a person).
         `clinic` is where the confirmed one is filed.
+
+        30 Nov 2026: or the clinic's other PC. At Aalo a patient's visit is
+        often opened briefly on one consultation PC and then properly on the
+        other; CMED's one API 2 went to the brief recording, and the real
+        consultation on the second PC waited to be erased (11 recordings at
+        Shyampur, Narayanganj, Mirpur and Dholpur, 26-29 Nov). Both PCs are the
+        clinic's own and CMED confirmed the visit, so a confirmed recording
+        from another PC of the same clinic is proof too (`other_pc` true). Only
+        a confirmed recording, never another PC's unused grant; and a PC of a
+        different clinic asking for the visit still holds it for a person.
 
         Or (21 Nov 2026) the same PC's grant that took CMED's message never
         became a recording at all, and has expired: VIS-T-31509, a new PC that
@@ -2109,29 +2119,39 @@ class V2Repository:
                        g.patient_id, g.doctor_id, g.cmed_hospital_id, g.start_time,
                        g.visit_date, c.session_id AS confirmed_by,
                        COALESCE(c.hospital_id, g2.hospital_id) AS clinic,
-                       g2.jti AS notice_grant
+                       g2.jti AS notice_grant,
+                       (g2.device_id <> g.device_id) AS other_pc
                   FROM sessions s
                   JOIN grant_authorisations g ON g.jti = s.grant_jti
                   JOIN grant_authorisations g2
-                    ON g2.jti <> g.jti AND g2.notice_id IS NOT NULL
-                   AND g2.device_id = g.device_id
+                    ON g2.jti <> g.jti
+                   AND (g2.device_id = g.device_id OR g2.hospital_id = g.hospital_id)
                    AND g2.patient_id = g.patient_id AND g2.doctor_id = g.doctor_id
                    AND g2.cmed_hospital_id = g.cmed_hospital_id
                    AND g2.start_time = g.start_time AND g2.visit_date = g.visit_date
                   LEFT JOIN sessions c ON c.grant_jti = g2.jti AND c.confirmation = 'confirmed'
                  WHERE s.confirmation IN ('pending', 'unconfirmed')
-                   AND (c.session_id IS NOT NULL
-                        OR (g2.session_id IS NULL AND g2.expires_at < now()
+                   -- a confirmed recording of the visit is proof, whether its own
+                   -- grant took CMED's message or it was confirmed by this sweep
+                   -- (visit-fd6dddd2, 29 Nov: the message went to GP-Male's unused
+                   -- grant, GP-Male's recording was confirmed from it, and the
+                   -- visit's GP-Female recordings had nothing holding the notice)
+                   AND ((c.session_id IS NOT NULL
+                         AND (g2.notice_id IS NOT NULL OR g2.device_id <> g.device_id))
+                        OR (g2.device_id = g.device_id AND g2.notice_id IS NOT NULL
+                            AND g2.session_id IS NULL AND g2.expires_at < now()
                             AND NOT EXISTS (SELECT 1 FROM sessions u
                                              WHERE u.grant_jti = g2.jti)))
                    AND g.notice_id IS NULL AND g.patient_id <> 'REDACTED'
                    AND NOT EXISTS (
                        SELECT 1 FROM grant_authorisations o
                         WHERE o.device_id <> g.device_id
+                          AND o.hospital_id <> g.hospital_id
                           AND o.patient_id = g.patient_id AND o.doctor_id = g.doctor_id
                           AND o.cmed_hospital_id = g.cmed_hospital_id
                           AND o.start_time = g.start_time AND o.visit_date = g.visit_date)
-                 ORDER BY s.session_id, (c.session_id IS NULL), c.opened_at DESC
+                 ORDER BY s.session_id, (c.session_id IS NULL),
+                          (g2.device_id <> g.device_id), c.opened_at DESC
                  LIMIT $1
             """, limit)
         return [dict(r) for r in rows]
