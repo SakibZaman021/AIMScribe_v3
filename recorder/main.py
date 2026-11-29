@@ -204,7 +204,6 @@ class AgentTray:
         self.icon = None
         self.state = BLOCKED if runtime.problems else READY
         self.summary = "Starting…"
-        self._last_alert_seen = ""
         self._stop = threading.Event()
         self._beat = 0                 # where the breathing is in its cycle
         self._waiting = -1             # pieces this PC still holds; -1 = unknown
@@ -477,11 +476,10 @@ class AgentTray:
                     if changed:
                         self.icon.update_menu()
 
-                controller = self.runtime.controller
-                if controller is not None and controller.last_alert != self._last_alert_seen:
-                    self._last_alert_seen = controller.last_alert
-                    if self._last_alert_seen:
-                        self.notify("AIMScribe integrity alert", self._last_alert_seen[:200])
+                # 30 Nov 2026 (the owner): no "AIMScribe integrity alert"
+                # pop-up on the consultation PC. Alerts are for the data
+                # collectors and researchers; they reach them from the server
+                # (the PC uploads every alert), never through the doctor.
             except Exception as exc:
                 logger.debug("Tray refresh error: %s", exc)
 
