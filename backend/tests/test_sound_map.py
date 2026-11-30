@@ -595,3 +595,38 @@ async def test_the_shift_summary_carries_one_sound_cut_line_and_no_message(dbs, 
     assert "Sound cuts: 2 recordings, 2 min lost · GP-Female" in text
     assert "no sound at all: 0" in text
     assert sent == []
+
+
+@needs_pg
+@pytest.mark.asyncio
+async def test_a_collectors_shift_summary_carries_no_recording_length(dbs, monkeypatch):
+    """1 Dec 2026 (the owner): as on the dashboard, no minutes in their summary."""
+    import collectors
+    device = await enrolled_device(dbs.repo)
+    sid = await a_session(dbs.repo, device, opened_ago=timedelta(minutes=30))
+    sent = []
+
+    async def keep(conn, **kw):
+        sent.append(kw)
+        return None
+
+    async def place(conn, place_id):
+        return {"name": "Dholpur"}
+
+    async def hospitals(place_id, conn=None):
+        return ["HOSP003"]
+
+    monkeypatch.setattr(collectors, "_record", keep)
+    monkeypatch.setattr(collectors, "_place", place)
+    monkeypatch.setattr(collectors, "place_hospitals", hospitals)
+    now = datetime.now(timezone.utc)
+    async with dbs.rec.acquire() as conn:
+        await conn.execute("UPDATE sessions SET closed_at = now(), total_duration_seconds = 389, "
+                           "close_reason = 'consultation_finished' WHERE session_id = $1", sid)
+        await collectors.send_shift_summary(conn, {
+            "id": 7, "place_id": 1, "email": "dc@example.test", "shift": "morning",
+            "started_at": now - timedelta(hours=1), "ended_at": now + timedelta(minutes=1)})
+    (note,) = sent
+    rows = [line for line in note["body"].splitlines() if "doctor DR0042" in line]
+    assert rows and all("min" not in line for line in rows)
+    assert any("finished" in line for line in rows)

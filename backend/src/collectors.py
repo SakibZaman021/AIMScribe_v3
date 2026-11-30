@@ -1476,13 +1476,14 @@ async def send_shift_summary(conn, shift: Dict[str, Any]) -> None:
              ""]
     for r in recordings:
         mic = microphone_label(r["microphones"], r["switches"])["label"]
-        minutes = round(float(r["total_duration_seconds"] or 0) / 60, 1)
         state = "quarantined" if r["quarantine_reason"] else \
             ("still open" if not r["closed_at"] else
              "finished" if stop_kind(r["close_reason"]) is None else
              "stopped: " + stop_label(r["close_reason"]))
+        # 1 Dec 2026 (the owner): no length - a data collector has no trace of
+        # how long a recording ran (as on the dashboard, PR #62).
         lines.append(f"{_hhmm(r['opened_at'])}  {r['hospital_id']}  doctor {r['doctor_id']}  "
-                     f"{minutes} min  {mic}  {state}")
+                     f"{mic}  {state}")
     body = "\n".join(lines) + "\n\n- AIMScribe"
     subject = f"Shift summary: {place['name']}, {len(recordings)} recordings"
     note_id = await _record(conn, email=shift["email"], event="shift_summary", subject=subject,
