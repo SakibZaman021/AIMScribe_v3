@@ -562,6 +562,9 @@ const PC_FILTERS = [
   // 24 Nov 2026: revoked PCs are hidden unless "Revoked" is chosen - since
   // the beta split every test PC is revoked here and lives on beta.
   ["all", "All", (q) => !q.revoked],
+  // 30 Nov 2026: the strip's own two.
+  ["online", "Online", (q) => !q.silent && !q.revoked],
+  ["recording", "Recording now", (q) => q.recording_now && !q.revoked],
   ["approval", "Waiting for approval", (q) => q.approval === "pending" && !q.revoked],
   ["offline", "Offline", (q) => q.silent && !q.revoked],
   ["outdated", "Needs update", (q) => q.outdated && !q.revoked],
@@ -578,9 +581,51 @@ function setPcFilter(f) {
   if (LAST) { drawPcFilters(LAST); drawRooms(LAST); drawTiles(LAST); }
 }
 
-function drawPcFilters(d) {
+/* 30 Nov 2026: every PC at a glance - always all eight numbers, zero
+   included, so "which is online, which is offline" needs no reading.
+   [filter, label, tone when not zero, note] */
+const PC_STRIP = [
+  ["online", "Online", "good"],
+  ["offline", "Offline", "bad"],
+  ["recording", "Recording now", "info"],
+  ["microphone", "Not on the Jabra", "warn"],
+  ["unencrypted", "Disk not encrypted", "bad"],
+  ["holding", "Audio waiting", "warn"],
+  ["held", "Holding a recording", "bad"],
+  ["outdated", "Needs update", "warn"],
+];
+
+function drawPcStrip(d) {
   const rooms = d.recorders.rooms || [];
+  const live = rooms.filter((q) => !q.revoked);
+  $("pcStrip").innerHTML = PC_STRIP.map(([id, label, tone]) => {
+    const test = PC_FILTERS.find((f) => f[0] === id)[2];
+    const these = rooms.filter(test);
+    const n = these.length;
+    let note = id === "online" ? `of ${plural(live.length, "PC")}` : n ? "PCs - show them" : "none";
+    if (id === "holding" && n) {
+      const pieces = these.reduce((s, q) => s + (q.pending_segments || 0), 0);
+      const mb = these.reduce((s, q) => s + (q.spool_mb || 0), 0);
+      note = `${plural(pieces, "piece")} · ${num(Math.round(mb))} MB on ${plural(n, "PC")}`;
+    }
+    const shade = id === "online" ? (n === live.length ? "good" : "warn")
+      : id === "recording" ? (n ? "info" : "") : (n ? tone : "good");
+    return `<button type="button" class="tile ${shade}" data-pc="${id}" aria-pressed="${PC_FILTER === id}">`
+      + `<span class="t-value">${num(n)}</span><span class="t-label">${esc(label)}</span>`
+      + `<span class="t-note">${esc(note)}</span></button>`;
+  }).join("");
+}
+$("pcStrip").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-pc]");
+  if (b) setPcFilter(b.dataset.pc === PC_FILTER ? "all" : b.dataset.pc);
+});
+
+function drawPcFilters(d) {
+  drawPcStrip(d);
+  const rooms = d.recorders.rooms || [];
+  const inStrip = new Set(PC_STRIP.map((s) => s[0]));
   $("pcFilters").innerHTML = PC_FILTERS.map(([id, label, test]) => {
+    if (inStrip.has(id) && PC_FILTER !== id) return "";
     const n = rooms.filter(test).length;
     if (id !== "all" && !n && PC_FILTER !== id) return "";
     return `<button type="button" class="chip" data-pc="${id}" aria-pressed="${PC_FILTER === id}">`
@@ -638,7 +683,8 @@ function drawRooms(d) {
       const state = (q.blocked ? tag("bad", "Blocked", q.blocked_reason || "")
           + `<br><button type="button" class="chip" data-decide="unblock" data-device="${esc(q.device_id)}">Unblock</button>`
         : q.revoked ? tag("quiet", "Revoked")
-        : q.silent ? tag("bad", "Offline") : tag("good", "Online"))
+        : q.silent ? tag("bad", "Offline") : tag("good", "Online")
+          + (q.recording_now ? " " + tag("info", "Recording") : ""))
         + (waits ? " " + tag("warn", "Waiting for CMED",
           "Registered itself. Approved when CMED confirms 2 of its recordings, or here.")
           + `<br><button type="button" class="chip" data-decide="approve" data-device="${esc(q.device_id)}">Approve</button>`
@@ -1372,6 +1418,15 @@ async function whoAmI() {
       $("navWatch").hidden = false;
       loadWatch(true);
     }
+    if (me.role === "researcher") {
+      // 30 Nov 2026: a researcher adds the data collectors of their own hospitals.
+      $("navPeople").hidden = false;
+      const label = $("navPeople").querySelector(".label");
+      if (label) label.textContent = "Data collectors";
+      VIEWS.people = ["Data collectors", "The data collectors of the hospitals you look after", false];
+      $("teamPanel").hidden = false;
+      loadTeam();
+    }
   } else if (me.google) {
     window.location.href = "/auth/login?next=/dashboard";
     throw new Error("Not signed in.");
@@ -1765,6 +1820,9 @@ let HOSPITAL_LIST = [];   // 038: for "Looks after"
 async function loadPeople() {
   try {
     const { people, mail, mail_status } = await adminCall("GET", "/api/v2/admin/people");
+    PEOPLE = people || [];
+    try { TEAM = await adminCall("GET", TEAM_PATH); } catch (err) { TEAM = null; }
+    fillHospitalPicker();
     if (!HOSPITAL_LIST.length) {
       try { HOSPITAL_LIST = (await adminCall("GET", "/api/v2/admin/places")).hospitals || []; }
       catch (err) { HOSPITAL_LIST = []; }
@@ -1793,9 +1851,22 @@ async function loadPeople() {
       : "Invitation emails are not working yet, so send them the link yourself. "
         + ((mail_status && mail_status.problem) || "");
     const when = (iso) => (iso ? new Date(iso).toLocaleString([], { timeZone: "Asia/Dhaka" }) : "never");
+    drawPeopleTabs();
+    // 30 Nov 2026: data collectors are shown by hospital (the team page).
+    if (PEOPLE_TAB === "collector") {
+      $("people").innerHTML = TEAM ? teamHtml(TEAM, true)
+        : empty("Data collectors could not be loaded", "Reload the page.", true);
+      applyPeopleSearch();
+      return;
+    }
+    const shown = people.filter((p) => p.role === PEOPLE_TAB);
+    if (!shown.length) {
+      $("people").innerHTML = empty("Nobody here yet", "Give access with the form above.", true);
+      return;
+    }
     $("people").innerHTML = `<table><thead><tr><th>Google account</th><th>Role</th>`
       + `<th>Looks after</th><th>Given by</th><th>Last signed in</th><th>Database login</th><th>Telegram</th><th></th></tr></thead><tbody>`
-      + people.map((p) => `<tr>`
+      + shown.map((p) => `<tr>`
         + td("Google account", `<b>${esc(p.email)}</b>${p.display_name ? `<br><span class="hint">${esc(p.display_name)}</span>` : ""}`
           + (p.role === "collector"
             ? `<br>${p.official_name ? esc(p.official_name) : tag("warn", "no official name")} `
@@ -1828,10 +1899,163 @@ async function loadPeople() {
         + td("", p.owner ? `<span class="hint">owner</span>`
           : `<button type="button" class="chip" data-remove="${esc(p.email)}">Remove</button>`)
         + `</tr>`).join("") + `</tbody></table>`;
+    applyPeopleSearch();
   } catch (err) {
     $("people").innerHTML = empty("People could not be loaded", err.message, true);
   }
 }
+
+/* ============================================================
+   30 Nov 2026: People by role, and the hospital team (team.py).
+   The owner keeps every power; a researcher adds, corrects and takes
+   off the data collectors of the hospitals they look after.
+   ============================================================ */
+let PEOPLE = [];
+let TEAM = null;
+let PEOPLE_TAB = "collector";
+const TEAM_PATH = "/api/v2/dashboard/team";
+const PEOPLE_TABS = [["admin", "Admins"], ["cmed", "CMED"], ["researcher", "Researchers"],
+                     ["collector", "Data collectors"]];
+
+function drawPeopleTabs() {
+  $("peopleTabs").innerHTML = PEOPLE_TABS.map(([role, label]) =>
+    `<button type="button" class="chip" data-ptab="${role}" aria-pressed="${PEOPLE_TAB === role}">`
+    + `<b>${num(PEOPLE.filter((p) => p.role === role).length)}</b> ${esc(label)}</button>`).join("");
+}
+$("peopleTabs").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-ptab]");
+  if (!b) return;
+  PEOPLE_TAB = b.dataset.ptab;
+  try { localStorage.setItem("aims.peopleTab", PEOPLE_TAB); } catch (err) { /* private window */ }
+  loadPeople();
+});
+try { PEOPLE_TAB = localStorage.getItem("aims.peopleTab") || PEOPLE_TAB; } catch (err) { /* none */ }
+
+function applyPeopleSearch() {
+  const q = ($("peopleSearch").value || "").trim().toLowerCase();
+  document.querySelectorAll("#people tbody tr").forEach((tr) => {
+    tr.hidden = !!q && !tr.textContent.toLowerCase().includes(q);
+  });
+}
+$("peopleSearch").addEventListener("input", applyPeopleSearch);
+
+function fillHospitalPicker() {
+  const hs = (TEAM && TEAM.hospitals) || [];
+  $("pHospital").innerHTML = `<option value="">Pick a hospital</option>`
+    + hs.map((h) => `<option value="${esc(h.hospital_id)}">${esc(h.name || h.hospital_id)}</option>`).join("");
+}
+
+function teamHtml(data, admin) {
+  const when = (iso) => (iso ? new Date(iso).toLocaleString([], { timeZone: "Asia/Dhaka" }) : "never");
+  const rows = (list) => `<table><thead><tr><th>Data collector</th><th>Phone</th><th>Telegram</th>`
+    + `<th>On shift now</th><th>Last signed in</th><th>Added by</th><th></th></tr></thead><tbody>`
+    + list.map((c) => `<tr>`
+      + td("Data collector", `<b>${esc(c.official_name || c.display_name || c.email)}</b> `
+        + (c.collector_code ? `<code>${esc(c.collector_code)}</code>` : tag("warn", "no ID"))
+        + `<br><span class="hint">${esc(c.email)}</span>`)
+      + td("Phone", c.phone ? esc(c.phone) : tag("warn", "no phone"))
+      + td("Telegram", c.telegram ? tag("good", "connected") : tag("warn", "not connected"))
+      + td("On shift now", c.on_shift ? tag("good", c.on_shift) : `<span class="hint">no</span>`)
+      + td("Last signed in", esc(when(c.last_signed_in)))
+      + td("Added by", esc(c.added_by || ""))
+      + td("", ["official_name:Name", "collector_code:ID", "phone:Phone"].map((pair) => {
+          const [field, label] = pair.split(":");
+          return `<button type="button" class="chip" data-tdetail="${field}" data-who="${esc(c.email)}" `
+            + `data-current="${esc(c[field] || "")}">${label}</button>`;
+        }).join(" ")
+        + ` <button type="button" class="chip" data-tremove="${esc(c.email)}">Remove</button>`)
+      + `</tr>`).join("") + `</tbody></table>`;
+  const hs = data.hospitals || [];
+  if (!hs.length) {
+    return empty(admin ? "No working hospitals" : "No hospitals are assigned to you yet",
+                 admin ? "" : "The owner decides which hospitals you look after.", true);
+  }
+  let html = "";
+  if (admin && (data.unplaced || []).length) {
+    html += `<section class="teamhosp"><div class="head wrap"><h4>${tag("bad", "At no hospital")}</h4>`
+      + `<span class="hint">Their place covers no hospital, so they see and hear nothing. `
+      + `Add them again at their hospital below, or remove them.</span></div>${rows(data.unplaced)}</section>`;
+  }
+  hs.forEach((h) => {
+    const cs = h.collectors || [];
+    const onShift = cs.filter((c) => c.on_shift).length;
+    const noTelegram = cs.filter((c) => !c.telegram).length;
+    const leads = (h.researchers || []).map((r) => esc(r.name || r.email)).join(", ") || "none";
+    html += `<section class="teamhosp"><div class="head wrap"><h4>${esc(h.name || h.hospital_id)}</h4>`
+      + `<span class="hint">${plural(cs.length, "data collector")} · ${num(onShift)} on shift now`
+      + (noTelegram ? ` · ${num(noTelegram)} without Telegram` : "")
+      + ` · researchers: ${leads}</span></div>`
+      + `<form class="peopleform body" data-tadd="${esc(h.hospital_id)}">`
+      + `<label>Google email of a new data collector at ${esc(h.name || h.hospital_id)}`
+      + `<input type="email" required autocomplete="off" placeholder="name@gmail.com"></label>`
+      + `<button type="submit" class="primary">Add data collector</button></form>`
+      + (cs.length ? rows(cs) : `<p class="hint body">No data collectors here yet.</p>`)
+      + `</section>`;
+  });
+  return html;
+}
+
+function teamSay(text) {
+  if (PORTAL && PORTAL.role === "admin") $("peopleMsg").textContent = text;
+  else $("teamMsg").textContent = text;
+}
+
+async function reloadTeam() {
+  if (PORTAL && PORTAL.role === "admin") { await loadPeople(); return; }
+  await loadTeam();
+}
+
+async function loadTeam() {
+  try {
+    TEAM = await adminCall("GET", TEAM_PATH);
+    $("team").innerHTML = teamHtml(TEAM, false);
+  } catch (err) {
+    $("team").innerHTML = empty("Data collectors could not be loaded", err.message, true);
+  }
+}
+
+function wireTeam(el) {
+  el.addEventListener("submit", async (e) => {
+    const f = e.target.closest("form[data-tadd]");
+    if (!f) return;
+    e.preventDefault();
+    const input = f.querySelector("input");
+    try {
+      const r = await adminCall("POST", `${TEAM_PATH}/collectors`,
+                                { email: input.value.trim(), hospital_id: f.dataset.tadd });
+      await reloadTeam();
+      teamSay(r.invited ? `Added ${r.email}. An invitation email was sent.`
+        : `Added ${r.email}. No invitation email was sent (${r.invite_error || "mail is not set up"}): `
+          + `send them ${r.link} yourself.`);
+    } catch (err) { teamSay(`Not added: ${err.message}`); }
+  });
+  el.addEventListener("click", async (e) => {
+    const dt = e.target.closest("[data-tdetail]");
+    if (dt) {
+      const what = { official_name: "Official name", collector_code: "ID (like DC-07)",
+                     phone: "Phone number" }[dt.dataset.tdetail];
+      const value = window.prompt(`${what} for ${dt.dataset.who} (empty to clear):`,
+                                  dt.dataset.current || "");
+      if (value === null) return;
+      try {
+        await adminCall("POST", `${TEAM_PATH}/collectors/details`,
+                        { email: dt.dataset.who, [dt.dataset.tdetail]: value });
+        await reloadTeam();
+      } catch (err) { window.alert(`Not saved: ${err.message}`); }
+      return;
+    }
+    const rm = e.target.closest("[data-tremove]");
+    if (!rm) return;
+    if (!window.confirm(`Remove data collector ${rm.dataset.tremove}? Their access ends now, on every device.`)) return;
+    try {
+      await adminCall("POST", `${TEAM_PATH}/collectors/remove`, { email: rm.dataset.tremove });
+      await reloadTeam();
+      teamSay(`${rm.dataset.tremove} was removed.`);
+    } catch (err) { window.alert(`Not removed: ${err.message}`); }
+  });
+}
+wireTeam($("people"));
+wireTeam($("team"));
 
 $("peopleForm").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -1841,8 +2065,16 @@ $("peopleForm").addEventListener("submit", async (e) => {
     const role = $("pRole").value;
     const body = { email, role };
     if (role === "collector") {
-      if (!$("pPlace").value) { $("peopleMsg").textContent = "Pick the collector's place first (add places below)."; return; }
-      body.place_id = Number($("pPlace").value);
+      // 30 Nov 2026: a data collector is given a hospital (team.py finds its place).
+      if (!$("pHospital").value) { $("peopleMsg").textContent = "Pick the collector's hospital first."; return; }
+      const r = await adminCall("POST", `${TEAM_PATH}/collectors`,
+                                { email, hospital_id: $("pHospital").value });
+      $("pEmail").value = "";
+      PEOPLE_TAB = "collector";
+      await loadPeople();
+      teamSay(r.invited ? `Added ${r.email}. An invitation email was sent.`
+        : `Added ${r.email}. No invitation email was sent (${r.invite_error || "mail is not set up"}): send them ${r.link} yourself.`);
+      return;
     }
     const r = await adminCall("POST", "/api/v2/admin/people", body);
     $("peopleMsg").textContent = r.invited ? `Invitation sent to ${r.email}.`
@@ -2564,8 +2796,6 @@ async function loadPlaces() {
       : tag("bad", "Email not working") + ` <span class="hint">${esc((mail && mail.problem) || "")}</span>`;
     const options = (hospitals || []).map((h) =>
       `<option value="${esc(h.hospital_id)}">${esc(h.name || h.hospital_id)}</option>`).join("");
-    $("pPlace").innerHTML = `<option value="">Pick a place</option>`
-      + PLACES.map((p) => `<option value="${esc(p.place_id)}">${esc(p.name)}</option>`).join("");
     $("places").innerHTML = !PLACES.length
       ? empty("No places yet", "Add one above, then put its hospitals in it.", true)
       : `<table><thead><tr><th>Place</th><th>Shifts</th><th>Hospitals</th><th>Data collectors</th>`

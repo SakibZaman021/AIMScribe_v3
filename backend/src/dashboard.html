@@ -220,6 +220,8 @@
       <section class="panel" aria-labelledby="h-pcs" id="pcsPanel">
         <div class="head wrap"><h3 id="h-pcs">PCs in the consulting rooms</h3>
           <div class="chips small" id="pcFilters" role="group" aria-label="Filter PCs"></div></div>
+        <!-- 30 Nov 2026: every PC at a glance; a number narrows the table to those PCs -->
+        <div class="tiles pcstrip" id="pcStrip" role="group" aria-label="PCs at a glance"></div>
         <div class="scroll"><div id="rooms"></div></div>
       </section>
     </section>
@@ -457,11 +459,23 @@
             <option value="cmed">CMED - clinical records (JSON) only, no audio</option>
             <option value="collector">Data collector - view only, own place</option>
           </select></label>
-          <label id="pPlaceLabel" hidden>Place <select id="pPlace"></select></label>
+          <label id="pPlaceLabel" hidden>Hospital <select id="pHospital"></select></label>
           <button type="submit" class="primary">Give access</button>
           <span id="peopleMsg" class="hint" role="status"></span>
         </form>
+        <!-- 30 Nov 2026: one tab per role; data collectors by hospital -->
+        <div class="chips bar" id="peopleTabs" role="group" aria-label="Show people by role"></div>
+        <div class="body row"><label class="search">Find a person
+          <input id="peopleSearch" type="search" autocomplete="off" placeholder="Name, email, phone or ID"></label></div>
         <div class="scroll"><div id="people"></div></div>
+      </section>
+      <!-- 30 Nov 2026: a researcher adds the data collectors of their own hospitals (team.py) -->
+      <section class="panel" aria-labelledby="h-team" id="teamPanel" hidden>
+        <div class="head wrap"><h3 id="h-team">Data collectors of your hospitals</h3>
+          <span class="hint">Add a data collector by their Google account. They see only their
+            hospital and never download. The owner is told of every change.</span></div>
+        <span id="teamMsg" class="hint body" role="status"></span>
+        <div id="team"></div>
       </section>
       <section class="panel" aria-labelledby="h-places" id="placesPanel" hidden>
         <div class="head wrap"><h3 id="h-places">Places</h3>

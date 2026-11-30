@@ -240,6 +240,9 @@ REQUIRED: List[Tuple[str, str, str, str]] = [
     # Without it a pipeline machine cannot change its keys.
     ("054_v3_pipeline_key_rotation.sql", "recordings", "column pipeline_machines.keys_since",
      _column("pipeline_machines", "keys_since")),
+    # Without it the team page (researchers adding collectors) fails.
+    ("055_v3_team_by_hospital.sql", "recordings", "column places.hidden_at",
+     _column("places", "hidden_at")),
     ("clinical/001_aims_clinical.sql", "clinical", "table encounters", _table("encounters")),
     # Without it a visit's files are not registered and v_visit_folder is missing.
     ("clinical/006_visit_folder.sql", "clinical", "table visit_objects",

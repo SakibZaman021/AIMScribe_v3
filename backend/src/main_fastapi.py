@@ -316,6 +316,10 @@ app.include_router(watchers.admin_router)
 # service's metrics, through signed jobs; off unless AIMS_PIPELINE=on.
 import pipeline  # noqa: E402
 app.include_router(pipeline.router)
+# The hospital team (30 Nov 2026): researchers add and remove the data
+# collectors of the hospitals they look after (team.py).
+import team  # noqa: E402
+app.include_router(team.router)
 
 
 # ============================================================================
