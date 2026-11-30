@@ -287,32 +287,155 @@ async def store(body: TrackIn, _: None = Depends(require_worker)):
 view_router = APIRouter(prefix="/api/v2/dashboard", tags=["sound map"])
 
 
-async def _pauses(conn, session_id: str) -> List[Dict[str, Any]]:
-    """Each pause's place in the audio: the pieces captured before it."""
-    entries = await conn.fetch("""
+# What the recorder logged, as it is drawn on the map (manifest "event" -> words, kind).
+EVENT_WORDS = {
+    "microphone": ("microphone", "mic"),
+    "microphone_switch": ("microphone switch", "mic"),
+    "integrity_alert": ("recorder alert", "alert"),
+    "sound_restored": ("sound back", "mic"),
+    "doctor_mark": ("Stop pressed", "doctor"),
+    "stop_pressed": ("Stop pressed", "doctor"),
+    "sensitive_start": ("Pause", "doctor"),
+    "sensitive_end": ("Pause ended", "doctor"),
+    "recording_paused": ("recording paused", "doctor"),
+    "api2_received": ("API 2 reached the PC", "cmed"),
+    "api4_end": ("CMED closed the visit (API 4)", "cmed"),
+    "session_held": ("recording held", "alert"),
+    "session_unconfirmed": ("not confirmed", "alert"),
+}
+ALERT_WORDS = {"silent_session": "no sound (muted, or not working)",
+               "microphone_switched": "microphone switched",
+               "microphone_unavailable": "microphone could not be opened",
+               "capture_failed": "audio capture failed",
+               "capture_read_errors": "audio read errors",
+               "resumed_after_restart": "resumed after a restart"}
+
+
+def _moment(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        return value
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+
+
+def timeline(pieces: List[Dict[str, Any]],
+             waiting: Iterable[int] = ()) -> Tuple[List[Dict[str, Any]], Any]:
+    """
+    Each piece's place in the audio (the pieces played one after another),
+    the pieces that never arrived (a gap in the numbers, or still on the PC),
+    and a function from a clock time to the second of the audio it fell in.
+    """
+    out: List[Dict[str, Any]] = []
+    pos, prev = 0.0, None
+    for p in sorted(pieces, key=lambda q: q["seq_no"]):
+        if prev is not None:
+            for gone in range(prev + 1, p["seq_no"]):
+                out.append({"seq_no": gone, "start": round(pos, 1), "missing": True})
+        seconds = float(p.get("duration_seconds") or 0)
+        out.append({"seq_no": p["seq_no"], "start": round(pos, 1), "seconds": round(seconds, 1),
+                    "silent": p.get("rms_mean") is not None and float(p["rms_mean"]) < DIGITAL_RMS,
+                    "_from": p.get("captured_start_at"), "_to": p.get("captured_end_at")})
+        pos += seconds
+        prev = p["seq_no"]
+    last = prev if prev is not None else 0
+    for gone in sorted(set(int(n) for n in waiting or []) - {q["seq_no"] for q in out}):
+        if gone > last:
+            out.append({"seq_no": gone, "start": round(pos, 1), "missing": True})
+    total = pos
+
+    def audio_at(when: Any) -> Optional[float]:
+        t = _moment(when)
+        if t is None:
+            return None
+        for q in out:
+            if q.get("missing") or q["_from"] is None or q["_to"] is None:
+                continue
+            if t < q["_from"]:
+                return q["start"]
+            if t <= q["_to"]:
+                return min(q["start"] + q["seconds"],
+                           q["start"] + (t - q["_from"]).total_seconds())
+        return total if any(not q.get("missing") and q["_to"] for q in out) else None
+
+    return out, audio_at
+
+
+async def _log(conn, s: Dict[str, Any], audio_at) -> Tuple[List[Dict[str, Any]],
+                                                           List[Dict[str, Any]]]:
+    """The recorder's log on the audio's clock, and the doctor's pauses (chain)."""
+    import json
+    events: List[Dict[str, Any]] = []
+    manifest = s["manifest"]
+    if isinstance(manifest, str):
+        try:
+            manifest = json.loads(manifest)
+        except ValueError:
+            manifest = None
+    listed = manifest.get("events") if isinstance(manifest, dict) else None
+    told = set()
+    for e in listed if isinstance(listed, list) else []:
+        if not isinstance(e, dict) or e.get("event") not in EVENT_WORDS:
+            continue
+        what, kind = EVENT_WORDS[e["event"]]
+        try:
+            at = float(e["audio_seconds"]) if e.get("audio_seconds") is not None else None
+        except (TypeError, ValueError):
+            at = None
+        if at is None:
+            at = audio_at(e.get("at"))
+        if at is None:
+            continue
+        told.add(kind)
+        events.append({"at": round(at, 1), "what": what, "kind": kind,
+                       "detail": str(e.get("detail") or "")[:140], "clock": e.get("at")})
+    # Before the recording closes, its log is not here yet: the alerts that came live.
+    if "alert" not in told:
+        for a in await conn.fetch("""
+            SELECT alert_type, raised_at FROM integrity_alerts
+             WHERE session_id = $1 ORDER BY raised_at LIMIT 200
+        """, s["session_id"]):
+            at = audio_at(a["raised_at"])
+            if at is not None and a["alert_type"] in ALERT_WORDS:
+                events.append({"at": round(at, 1), "what": "recorder alert",
+                               "kind": "mic" if "microphone" in a["alert_type"] else "alert",
+                               "detail": ALERT_WORDS[a["alert_type"]],
+                               "clock": a["raised_at"].isoformat()})
+    pauses: List[Dict[str, Any]] = []
+    for e in await conn.fetch("""
         SELECT entry_type, occurred_at FROM chain_entries
          WHERE session_id = $1 AND entry_type IN ('pause', 'resume')
          ORDER BY entry_no
-    """, session_id)
-    if not entries:
-        return []
-    pieces = await conn.fetch("""
-        SELECT duration_seconds, captured_end_at FROM segments
-         WHERE session_id = $1 ORDER BY seq_no
-    """, session_id)
-    out: List[Dict[str, Any]] = []
-    for e in entries:
-        if e["entry_type"] != "pause" or e["occurred_at"] is None:
-            if e["entry_type"] == "resume" and out and out[-1].get("minutes") is None:
-                started = out[-1].pop("_at")
-                out[-1]["minutes"] = round((e["occurred_at"] - started).total_seconds() / 60, 1)
+    """, s["session_id"]):
+        if e["occurred_at"] is None:
             continue
-        at = sum(float(p["duration_seconds"] or 0) for p in pieces
-                 if p["captured_end_at"] is not None and p["captured_end_at"] <= e["occurred_at"])
-        out.append({"audio_seconds": int(at), "minutes": None, "_at": e["occurred_at"]})
-    for p in out:
+        if e["entry_type"] == "pause":
+            pauses.append({"audio_seconds": int(audio_at(e["occurred_at"]) or 0),
+                           "minutes": None, "_at": e["occurred_at"]})
+        elif pauses and pauses[-1]["minutes"] is None:
+            pauses[-1]["minutes"] = round(
+                (e["occurred_at"] - pauses[-1]["_at"]).total_seconds() / 60, 1)
+    for p in pauses:
+        events.append({"at": float(p["audio_seconds"]), "what": "doctor paused",
+                       "kind": "doctor", "clock": p["_at"].isoformat(),
+                       "detail": (f"nothing recorded for {p['minutes']} min"
+                                  if p["minutes"] is not None else
+                                  "nothing recorded while paused")})
         p.pop("_at", None)
-    return out
+    # CMED's API 2 and API 3 reaching the server (18 Nov): where in the audio.
+    if s["cmed_code"]:
+        import dashboard
+        times = (await dashboard._cmed_message_times([s])).get(s["session_id"], {})
+        for name, words in (("api2_at", "API 2 (patient) reached the server"),
+                            ("api3_at", "API 3 (prescription) reached the server")):
+            if times.get(name):
+                at = audio_at(times[name])
+                if at is not None:
+                    events.append({"at": round(at, 1), "what": words, "kind": "cmed",
+                                   "detail": "", "clock": times[name]})
+    events.sort(key=lambda e: e["at"])
+    return events, pauses
 
 
 @view_router.get("/recordings/{session_id}/sound-map")
@@ -321,42 +444,55 @@ async def sound_map(session_id: str, request: Request,
                     scope: Any = Depends(collectors.hospital_scope)):
     """
     One recording's map: a level a second (dBFS, or null for no signal), the
-    lost runs with their kind, and the doctor's pauses. From the worker's
-    measurement when it has run; until then from the pieces (coarse).
+    lost runs with their kind, where each piece starts (and any that never
+    arrived), and what the recorder logged - all on the audio's own clock.
+    From the worker's measurement when it has run; until then from the
+    pieces (coarse).
     """
     if len(session_id) > 64:
         raise HTTPException(status_code=404, detail="no such recording")
     async with _pool().acquire() as conn:
         s = await conn.fetchrow("""
             SELECT s.session_id, s.hospital_id, s.doctor_id, s.patient_id, s.opened_at,
-                   (SELECT machine_name FROM devices d WHERE d.device_id = s.device_id) AS pc
-              FROM sessions s WHERE s.session_id = $1
+                   s.closed_at, s.manifest, s.pc_waiting_numbers,
+                   (SELECT machine_name FROM devices d WHERE d.device_id = s.device_id) AS pc,
+                   g.cmed_hospital_id AS cmed_code,
+                   COALESCE(s.visit_id, g.visit_id) AS cmed_visit_id,
+                   g.start_time AS cmed_start_time
+              FROM sessions s
+              LEFT JOIN grant_authorisations g
+                     ON g.jti = s.grant_jti AND g.patient_id = s.patient_id
+             WHERE s.session_id = $1
         """, session_id)
         allowed = collectors.narrow(scope, s["hospital_id"] if s else None)
         if s is None or allowed == []:
             raise HTTPException(status_code=404, detail="no such recording")
         row = await conn.fetchrow("SELECT * FROM sound_maps WHERE session_id = $1",
                                   session_id)
+        pieces = [dict(p) for p in await conn.fetch("""
+            SELECT seq_no, duration_seconds, rms_mean, captured_start_at, captured_end_at
+              FROM segments WHERE session_id = $1 ORDER BY seq_no
+        """, session_id)]
         if row is not None and row["track"]:
             track, source = bytes(row["track"]), row["source"]
         else:
-            pieces = await conn.fetch("""
-                SELECT duration_seconds, rms_mean FROM segments
-                 WHERE session_id = $1 ORDER BY seq_no
-            """, session_id)
-            track, source = piece_track([dict(p) for p in pieces]), "pieces_rms"
-        pauses = await _pauses(conn, session_id)
+            track, source = piece_track(pieces), "pieces_rms"
+        laid, audio_at = timeline(pieces, s["pc_waiting_numbers"] or [])
+        events, pauses = await _log(conn, s, audio_at)
     summary = summarise(track)
     return {
         "session_id": session_id, "hospital_id": s["hospital_id"],
         "doctor_id": s["doctor_id"], "patient_id": s["patient_id"], "pc": s["pc"],
         "opened_at": s["opened_at"].isoformat() if s["opened_at"] else None,
+        "closed": s["closed_at"] is not None,
         "source": source,
         "computed_at": row["computed_at"].isoformat() if row is not None else None,
         "unavailable": row["unavailable"] if row is not None else None,
         "levels": [None if b == NO_SIGNAL else b - 100 for b in track],
-        "summary": {k: v for k, v in summary.items()},
+        "summary": dict(summary),
         "words": WORDS.get(summary["worst"], summary["worst"]),
+        "pieces": [{k: v for k, v in q.items() if not k.startswith("_")} for q in laid],
+        "events": events,
         "pauses": pauses,
     }
 

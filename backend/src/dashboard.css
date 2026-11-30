@@ -642,22 +642,48 @@ label.search input { min-width: 18rem; }
 .teamtiles .t-value { font-size: 24px; margin-top: 2px; }
 .teamtiles .t-label { color: var(--ink); }
 
-/* 1 Dec 2026: the sound map pop-up (dashboard.js soundMap). */
-.sounddlg { width: min(920px, calc(100vw - 32px)); }
-.sounddlg-in { padding: 18px 20px 20px; }
+/* 1 Dec 2026: the sound map pop-up (dashboard.js soundMapHtml), as in the design. */
+.sounddlg { width: min(980px, calc(100vw - 32px)); }
+.sounddlg-in { padding: 18px 20px 20px; display: grid; gap: 10px; }
 .sounddlg-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .sounddlg-head h2 { margin: 0; font-size: 17px; }
-.soundsum { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 10px; }
-.soundsvg { width: 100%; height: auto; display: block; }
-.soundsvg .lvl { fill: var(--accent); opacity: .55; }
-.soundsvg .nosig.drop { fill: var(--muted); opacity: .45; }
-.soundsvg .nosig.short { fill: var(--warn); }
-.soundsvg .nosig.cut, .soundsvg .nosig.to_end, .soundsvg .nosig.start { fill: var(--bad); }
-.soundsvg .pause { stroke: var(--info); stroke-width: 2; stroke-dasharray: 3 3; }
-.soundsvg .axis { fill: var(--muted); font-size: 11px; }
-.soundsvg .base { stroke: var(--line); }
-.soundkey { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 8px; font-size: 12px; color: var(--muted); }
-.soundkey i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
-.soundlist { margin: 12px 0 0; padding: 0; list-style: none; font-size: 13px; }
-.soundlist li { padding: 4px 0; border-top: 1px solid var(--line); }
+.smstrip { display: flex; flex-wrap: wrap; gap: 6px 22px; font: 13.5px var(--mono); font-variant-numeric: tabular-nums; }
+.smstrip b { font-weight: 600; }
+.smlost { font: 13.5px var(--mono); color: var(--bad-ink); }
+.smlost b { font-weight: 700; }
+.smok { font: 13px var(--mono); color: var(--good-ink); }
+.smbad { color: var(--bad-ink); font-style: normal; }
+.smbox { position: relative; overflow-x: auto; }
+.smsvg { width: 100%; min-width: 600px; height: auto; display: block; user-select: none; }
+.smsvg text { font-family: var(--mono); }
+.smgrid { stroke: var(--line); stroke-width: 1; }
+.smaxis { fill: var(--muted); font-size: 11px; }
+.smquiet { fill: var(--surface-3); opacity: .8; }
+.smfloor { stroke: var(--bad); stroke-width: 1; stroke-dasharray: 4 3; }
+.smfloortxt { fill: var(--bad); font-size: 11px; }
+.smrun.gate { fill: var(--muted); opacity: .35; }
+.smrun.short { fill: var(--warn); opacity: .32; }
+.smrun.cut, .smrun.end, .smrun.start { fill: var(--bad); opacity: .24; }
+.smline { fill: none; stroke: var(--info); stroke-width: 1.3; stroke-linejoin: round; }
+.smcut { fill: var(--bad); font-size: 11.5px; font-weight: 600; }
+.smpiece { stroke: var(--ink-2); stroke-width: 1.2; }
+.smpiece.silent { stroke: var(--bad); stroke-width: 2; }
+.smmiss { stroke: var(--bad); stroke-width: 2; fill: none; }
+.smhov { fill: var(--ink); opacity: .12; pointer-events: none; }
+.smtip { position: absolute; pointer-events: none; background: var(--ink); color: var(--bg);
+  font: 12px/1.45 var(--mono); padding: 6px 9px; border-radius: 6px; max-width: 360px;
+  transform: translate(-50%, calc(-100% - 12px)); box-shadow: 0 6px 18px rgba(0, 0, 0, .3); z-index: 2; }
+.smtip .smbad { color: #ff9a9a; }
+.smkey { display: flex; flex-wrap: wrap; gap: 6px 16px; font: 12px var(--mono); color: var(--ink-2); }
+.smkey i, .smlog i.dia { display: inline-block; width: 13px; height: 9px; border-radius: 2px; margin-right: 6px; vertical-align: 0; }
+.smkey i.q { background: var(--surface-3); border: 1px solid var(--line); }
+.smkey i.tick { width: 2px; height: 11px; background: var(--ink-2); border-radius: 0; }
+.smkey i.dia, .smlog i.dia { width: 8px; height: 8px; transform: rotate(45deg); border-radius: 1px; margin: 0 7px 0 3px; }
+.smlog { font-size: 13px; border-top: 1px solid var(--line); padding-top: 8px; }
+.smlog summary { cursor: pointer; font-weight: 600; }
+.smlog ol { list-style: none; margin: 6px 0 0; padding: 0; max-height: 220px; overflow: auto; }
+.smlog li { padding: 3px 6px; border-radius: 4px; cursor: pointer; font-variant-numeric: tabular-nums; }
+.smlog li:hover { background: var(--surface-2); }
+.smlog .smdet { color: var(--muted); }
+.smlog li b { font-family: var(--mono); font-weight: 600; margin-right: 6px; }
 a.soundlink { cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }

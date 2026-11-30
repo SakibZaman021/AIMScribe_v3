@@ -949,90 +949,185 @@ function soundLink(r) {
     + `data-soundmap="${esc(r.session_id)}" title="${esc(tip)}">${esc(s.words)} \u2197</a>`;
 }
 
-const SOUND_WORDS = { drop: "1-2 s drop", short: "short drop", cut: "sound cut",
-                      to_end: "lost to the end", start: "no sound yet" };
+const SOUND_NAMES = { sound: "sound", quiet: "quiet room", gate: "drop 1-2 s (normal)",
+  short: "short drop 3-9 s", cut: "NO SIGNAL · sound cut", end: "NO SIGNAL · lost to the end",
+  start: "no sound yet (start)" };
+const SOUND_KIND = { drop: "gate", short: "short", cut: "cut", to_end: "end", start: "start" };
+const SOUND_EVENT_COLOR = { doctor: "var(--warn)", mic: "var(--info)", cmed: "var(--good)",
+  alert: "var(--bad)" };
 const mmss = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
 
-function soundMapHtml(m) {
+/* 1 Dec 2026: the map as drawn in the design (a line a second in dBFS, the quiet
+   room band, the lost runs shaded, each cut labelled), plus each piece's start,
+   any piece that never arrived and the recorder's log. Drag across it to read
+   a second and what was logged there. */
+function soundMapModel(m) {
   const lv = m.levels || [];
   const n = lv.length;
-  const s = m.summary || {};
-  if (!n) return empty("No audio to map", m.unavailable || "The recording has no readable audio.");
-  const W = 880, H = 150, top = 6, base = 128, floor = -80;
-  const px = (sec) => (sec / n) * W;
-  const y = (db) => base - ((Math.max(floor, Math.min(0, db)) - floor) / -floor) * (base - top);
-  // The level: one column per pixel at most (the loudest second in it).
-  const cols = Math.min(W, n), per = n / cols;
-  let bars = "";
-  for (let c = 0; c < cols; c++) {
-    let best = null;
-    const from = Math.floor(c * per), to = Math.max(from + 1, Math.floor((c + 1) * per));
-    for (let i = from; i < Math.min(n, to); i++) {
-      if (lv[i] != null && (best == null || lv[i] > best)) best = lv[i];
-    }
-    if (best != null) {
-      const yy = y(best);
-      bars += `<rect class="lvl" x="${(c * W / cols).toFixed(1)}" y="${yy.toFixed(1)}" `
-        + `width="${Math.max(1, W / cols).toFixed(1)}" height="${(base - yy).toFixed(1)}"/>`;
-    }
-  }
-  // The no-signal runs, coloured by kind; the silence before the sound began too.
-  const runs = (s.runs || []).slice();
+  const dead = lv.map((v) => v == null);
+  const live = lv.filter((v) => v != null).sort((a, b) => a - b);
+  const floor = live.length >= 10 ? live[Math.floor(live.length * 0.1)] : null;
+  const cls = new Array(n).fill("sound");
+  if (floor != null) for (let i = 0; i < n; i++) if (!dead[i] && lv[i] < floor + 6) cls[i] = "quiet";
+  const runs = ((m.summary || {}).runs || []).map((r) => ({ a: r.start, L: r.seconds, k: SOUND_KIND[r.kind] || r.kind }));
   let lead = 0;
-  while (lead < n && lv[lead] == null) lead++;
-  if (lead > 0 && lead < n) runs.unshift({ start: 0, seconds: lead, kind: "start" });
-  const marks = runs.map((r) => `<rect class="nosig ${esc(r.kind)}" x="${px(r.start).toFixed(1)}" `
-    + `y="${top}" width="${Math.max(2, px(r.seconds)).toFixed(1)}" height="${base - top}">`
-    + `<title>${mmss(r.start)} to ${mmss(r.start + r.seconds)}: ${esc(SOUND_WORDS[r.kind] || r.kind)}`
-    + ` (${r.seconds} s)</title></rect>`).join("");
-  const pauses = (m.pauses || []).map((p) => `<line class="pause" x1="${px(p.audio_seconds).toFixed(1)}" `
-    + `x2="${px(p.audio_seconds).toFixed(1)}" y1="${top}" y2="${base}"><title>Paused by the doctor`
-    + `${p.minutes != null ? ` for ${p.minutes} min` : ""} (nothing recorded then)</title></line>`).join("");
-  const step = [30, 60, 120, 300, 600, 900, 1800].find((t) => n / t <= 10) || 3600;
-  let ticks = "";
-  for (let t = 0; t <= n; t += step) {
-    ticks += `<text class="axis" x="${Math.min(W - 28, px(t)).toFixed(1)}" y="${base + 16}">${mmss(t)}</text>`;
+  while (lead < n && dead[lead]) lead++;
+  if (lead > 0 && lead < n) runs.unshift({ a: 0, L: lead, k: "start" });
+  runs.forEach((r) => { for (let i = r.a; i < Math.min(n, r.a + r.L); i++) cls[i] = r.k; });
+  return { lv, n, dead, floor, cls, runs };
+}
+
+function soundMapHtml(m) {
+  const { lv, n, floor, cls, runs } = soundMapModel(m);
+  if (!n) return empty("No audio to map", m.unavailable || "The recording has no readable audio.");
+  const count = (k) => cls.filter((c) => c === k).length;
+  const lost = count("cut") + count("end");
+  const cuts = runs.filter((r) => r.k === "cut" || r.k === "end").length;
+  const strip = `<div class="smstrip"><span>length <b>${mmss(n)}</b></span>`
+    + `<span>sound <b>${mmss(count("sound"))}</b></span><span>quiet room <b>${mmss(count("quiet"))}</b></span>`
+    + `<span>drops 1-2 s <b>${runs.filter((r) => r.k === "gate").length}</b></span>`
+    + `<span>short drops <b>${runs.filter((r) => r.k === "short").length}</b></span>`
+    + `<span>pieces <b>${(m.pieces || []).filter((p) => !p.missing).length}</b>`
+    + `${(m.pieces || []).some((p) => p.missing) ? ` <i class="smbad">(${(m.pieces || []).filter((p) => p.missing).length} never arrived)</i>` : ""}</span></div>`
+    + (lost ? `<div class="smlost">lost <b>${mmss(lost)}</b> in ${cuts} cut${cuts > 1 ? "s" : ""}</div>`
+      : `<div class="smok">no sound lost after the talk began</div>`);
+
+  const W = 900, H = 330, L = 52, R = 14, T = 40, B = 74;
+  const bottom = H - B;
+  const x = (t) => L + (t / n) * (W - L - R);
+  const y = (v) => T + (0 - Math.max(-90, Math.min(0, v))) / 90 * (bottom - T);
+  let g = "";
+  for (let v = 0; v >= -90; v -= 15) {
+    g += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" class="smgrid"/>`
+      + `<text x="${L - 8}" y="${y(v) + 4}" text-anchor="end" class="smaxis">${v}</text>`;
   }
-  const svg = `<svg class="soundsvg" viewBox="0 0 ${W} ${H}" role="img" `
-    + `aria-label="Sound level each second; coloured bands where there was no signal">`
-    + `<line class="base" x1="0" x2="${W}" y1="${base}" y2="${base}"/>${bars}${marks}${pauses}${ticks}</svg>`;
-  const lost = s.lost_seconds || 0;
-  const tone = s.worst === "cut" || s.worst === "to_end" || s.worst === "no_sound" ? "bad"
-    : s.worst === "short" ? "warn" : "good";
-  const chips = [tag(tone, m.words), tag(lost ? tone : "good", `${mmss(lost)} lost`,
-                     "No-signal runs of 3 s or more after the sound began")];
-  if (s.cuts) chips.push(tag("bad", `${s.cuts} cut${s.cuts > 1 ? "s" : ""} of 10 s or more`));
-  if (s.to_end_seconds) chips.push(tag("bad", `never came back: last ${mmss(s.to_end_seconds)}`));
-  if (s.short_drops) chips.push(tag("warn", `${s.short_drops} short drop${s.short_drops > 1 ? "s" : ""} (3-9 s)`));
-  if (s.drops) chips.push(tag("", `${s.drops} drop${s.drops > 1 ? "s" : ""} of 1-2 s (normal)`));
-  const list = runs.filter((r) => r.kind !== "drop").map((r) => `<li><b>${mmss(r.start)} to `
-    + `${mmss(r.start + r.seconds)}</b> \u00b7 ${mmss(r.seconds)} \u00b7 ${esc(SOUND_WORDS[r.kind] || r.kind)}</li>`).join("");
+  g += `<text x="12" y="${T - 22}" class="smaxis">dBFS</text>`;
+  const step = [30, 60, 120, 300, 600, 900, 1800, 3600].find((s) => n / s <= 10) || 7200;
+  for (let t = 0; t <= n; t += step) {
+    g += `<line x1="${x(t)}" x2="${x(t)}" y1="${T}" y2="${bottom}" class="smgrid" stroke-dasharray="2 3"/>`
+      + `<text x="${x(t)}" y="${bottom + 16}" text-anchor="middle" class="smaxis">${mmss(t)}</text>`;
+  }
+  if (floor != null && floor + 6 > -75) {
+    g += `<rect x="${L}" y="${y(floor + 6)}" width="${W - L - R}" height="${y(-75) - y(floor + 6)}" class="smquiet"/>`;
+  }
+  g += `<line x1="${L}" x2="${W - R}" y1="${y(-78)}" y2="${y(-78)}" class="smfloor"/>`
+    + `<text x="${W - R - 4}" y="${y(-78) + 13}" text-anchor="end" class="smfloortxt">no signal below -78</text>`;
+  runs.forEach((r) => {
+    g += `<rect x="${x(r.a)}" y="${T}" width="${Math.max(1.5, x(r.a + r.L) - x(r.a))}" height="${bottom - T}" class="smrun ${r.k}"/>`;
+  });
+  let path = "";
+  for (let i = 0; i < n; i++) path += `${i ? "L" : "M"}${x(i + 0.5).toFixed(1)},${y(lv[i] == null ? -90 : lv[i]).toFixed(1)}`;
+  g += `<path d="${path}" class="smline"/>`;
+  let lastEnd = -1e9;
+  runs.filter((r) => r.k === "cut" || r.k === "end").forEach((r) => {
+    const cx = Math.min(W - R - 60, Math.max(L + 60, x(r.a + r.L / 2)));
+    const row = cx - lastEnd < 150 ? 1 : 0;
+    g += `<text x="${cx}" y="${T - 8 - row * 13}" text-anchor="middle" class="smcut">${mmss(r.a)}-${mmss(r.a + r.L)} · ${r.L} s</text>`;
+    if (!row) lastEnd = cx;
+  });
+  // Lane 1: the pieces (a tick where each starts; a red cross where one never arrived).
+  const laneP = bottom + 30, laneE = bottom + 52;
+  g += `<text x="${L - 8}" y="${laneP + 4}" text-anchor="end" class="smaxis">pieces</text>`
+    + `<line x1="${L}" x2="${W - R}" y1="${laneP}" y2="${laneP}" class="smgrid"/>`;
+  (m.pieces || []).forEach((p) => {
+    const px = x(Math.min(n, p.start));
+    g += p.missing
+      ? `<path d="M${px - 4},${laneP - 4}L${px + 4},${laneP + 4}M${px + 4},${laneP - 4}L${px - 4},${laneP + 4}" class="smmiss"/>`
+      : `<line x1="${px}" x2="${px}" y1="${laneP - 5}" y2="${laneP + 5}" class="smpiece${p.silent ? " silent" : ""}"/>`;
+  });
+  // Lane 2: the recorder's log.
+  g += `<text x="${L - 8}" y="${laneE + 4}" text-anchor="end" class="smaxis">log</text>`
+    + `<line x1="${L}" x2="${W - R}" y1="${laneE}" y2="${laneE}" class="smgrid"/>`;
+  (m.events || []).forEach((e) => {
+    const ex = x(Math.min(n, e.at));
+    g += `<path d="M${ex},${laneE - 6}L${ex + 5},${laneE}L${ex},${laneE + 6}L${ex - 5},${laneE}Z" fill="${SOUND_EVENT_COLOR[e.kind] || "var(--muted)"}"/>`;
+  });
+  g += `<rect id="smHov" x="0" y="${T}" width="0" height="${laneE + 8 - T}" class="smhov"/>`
+    + `<rect id="smHit" x="${L}" y="${T}" width="${W - L - R}" height="${laneE + 8 - T}" fill="transparent" style="touch-action:none;cursor:crosshair"/>`;
+  const svg = `<div class="smbox"><svg id="smSvg" class="smsvg" viewBox="0 0 ${W} ${H}" role="img" `
+    + `aria-label="Sound level each second, lost parts shaded, pieces and the recorder's log below">${g}</svg>`
+    + `<div id="smTip" class="smtip" hidden></div></div>`;
+  const key = `<div class="smkey"><span><i style="background:var(--info)"></i>level, one point per second</span>`
+    + `<span><i class="q"></i>quiet room, microphone open</span>`
+    + `<span><i style="background:var(--muted)"></i>speakerphone drop, 1-2 s (normal)</span>`
+    + `<span><i style="background:var(--warn)"></i>short drop, 3-9 s</span>`
+    + `<span><i style="background:var(--bad)"></i>no signal, 10 s or more</span>`
+    + `<span><i class="tick"></i>piece starts</span><span><b class="smbad">×</b> piece never arrived</span>`
+    + `<span><i class="dia" style="background:var(--warn)"></i>doctor (Stop, Pause)</span>`
+    + `<span><i class="dia" style="background:var(--info)"></i>microphone</span>`
+    + `<span><i class="dia" style="background:var(--good)"></i>CMED (API 2, API 3)</span>`
+    + `<span><i class="dia" style="background:var(--bad)"></i>recorder alert</span></div>`;
+  const log = (m.events || []).length
+    ? `<details class="smlog" open><summary>Recorder log (${m.events.length})</summary><ol>`
+      + m.events.map((e, i) => `<li data-smat="${e.at}" data-smi="${i}"><b>${mmss(e.at)}</b> `
+        + `<i class="dia" style="background:${SOUND_EVENT_COLOR[e.kind] || "var(--muted)"}"></i>`
+        + `${esc(e.what)}${e.detail ? ` · <span class="smdet">${esc(e.detail)}</span>` : ""}</li>`).join("")
+      + `</ol></details>`
+    : `<p class="hint">The recorder's log arrives with the recording when it closes${m.closed ? "; this one carried none" : ""}.</p>`;
   const how = m.source === "pieces_rms"
     ? "Estimated from whole pieces: the second-by-second map is made a few minutes after the recording closes. A short cut inside a piece does not show yet."
     : `Measured second by second${m.computed_at ? `, ${when(m.computed_at)}` : ""}.`;
-  return `<div class="soundsum">${chips.join("")}</div>${svg}`
-    + `<div class="soundkey"><span><i style="background:var(--accent);opacity:.55"></i>sound level</span>`
-    + `<span><i style="background:var(--bad)"></i>no signal, 10 s or more</span>`
-    + `<span><i style="background:var(--warn)"></i>3-9 s</span>`
-    + `<span><i style="background:var(--muted);opacity:.45"></i>1-2 s (normal)</span>`
-    + `<span><i style="background:var(--info)"></i>doctor paused</span></div>`
-    + (list ? `<ul class="soundlist">${list}</ul>` : "")
-    + `<p class="hint" style="margin-top:10px">${esc(how)} No signal = the microphone gave zeros `
-    + `(muted, or blocked by Windows); a quiet room never looks like this.</p>`;
+  return strip + svg + key + log
+    + `<p class="hint" style="margin-top:8px">${esc(how)} Drag across the map to read each second. `
+    + `No signal = the microphone gave zeros (muted, or blocked by Windows); a quiet room never falls that low.</p>`;
+}
+
+function wireSoundMap(m) {
+  const svg = $("smSvg");
+  if (!svg) return;
+  const { lv, n, dead, cls } = soundMapModel(m);
+  const W = 900, L = 52, R = 14;
+  const x = (t) => L + (t / n) * (W - L - R);
+  const tip = $("smTip"), hov = $("smHov"), hit = $("smHit");
+  const pieces = (m.pieces || []).filter((p) => !p.missing);
+  const near = (t, span) => (m.events || []).filter((e) => Math.abs(e.at - t) <= span);
+  function at(t, clientX, clientY) {
+    t = Math.max(0, Math.min(n - 1, Math.floor(t)));
+    hov.setAttribute("x", x(t)); hov.setAttribute("width", Math.max(1.5, x(t + 1) - x(t)));
+    const piece = pieces.filter((p) => p.start <= t).pop();
+    const span = Math.max(2, n * 8 / (W - L - R));   // about 8 pixels either side
+    const lines = [`<b>${mmss(t)}</b> · ${dead[t] ? "digital silence" : `${lv[t]} dBFS`} · ${esc(SOUND_NAMES[cls[t]] || cls[t])}`];
+    if (piece) lines.push(`piece ${piece.seq_no} (${mmss(piece.start)}-${mmss(piece.start + piece.seconds)})${piece.silent ? " · silent piece" : ""}`);
+    (m.pieces || []).filter((p) => p.missing && Math.abs(p.start - t) <= span)
+      .forEach((p) => lines.push(`<span class="smbad">piece ${p.seq_no} never arrived</span>`));
+    near(t, span).forEach((e) => lines.push(`${mmss(e.at)} ${esc(e.what)}${e.detail ? `: ${esc(e.detail)}` : ""}`));
+    tip.innerHTML = lines.join("<br>");
+    tip.hidden = false;
+    const box = svg.parentElement.getBoundingClientRect();
+    const r = svg.getBoundingClientRect();
+    const left = clientX != null ? clientX - box.left : (x(t) / W) * r.width;
+    const top = clientY != null ? clientY - box.top : r.height * 0.3;
+    tip.style.left = `${Math.max(90, Math.min(box.width - 90, left))}px`;
+    tip.style.top = `${top}px`;
+  }
+  function fromPointer(ev) {
+    const r = svg.getBoundingClientRect();
+    const px = (ev.clientX - r.left) * (W / r.width);
+    at((px - L) / (W - L - R) * n, ev.clientX, ev.clientY);
+  }
+  hit.addEventListener("pointermove", fromPointer);
+  hit.addEventListener("pointerdown", (ev) => { hit.setPointerCapture && hit.setPointerCapture(ev.pointerId); fromPointer(ev); });
+  hit.addEventListener("pointerleave", () => { tip.hidden = true; hov.setAttribute("width", 0); });
+  document.querySelectorAll("[data-smat]").forEach((li) => {
+    const go = () => at(Number(li.dataset.smat));
+    li.addEventListener("mouseenter", go);
+    li.addEventListener("click", go);
+  });
 }
 
 async function openSoundMap(id) {
   const dlg = $("soundDialog");
   $("soundWhere").textContent = "";
-  $("soundBody").innerHTML = `<p class="hint">Loading the sound map\u2026</p>`;
+  $("soundBody").innerHTML = `<p class="hint">Loading the sound map…</p>`;
   if (!dlg.open) {
     if (typeof dlg.showModal === "function") dlg.showModal(); else dlg.setAttribute("open", "");
   }
   try {
     const m = await api(`/recordings/${encodeURIComponent(id)}/sound-map`);
     $("soundWhere").textContent = [m.hospital_id, m.pc, m.doctor_id,
-      m.patient_id ? `patient ${m.patient_id}` : "", when(m.opened_at)].filter(Boolean).join(" \u00b7 ");
+      m.patient_id ? `patient ${m.patient_id}` : "", when(m.opened_at)].filter(Boolean).join(" · ");
     $("soundBody").innerHTML = soundMapHtml(m);
+    wireSoundMap(m);
   } catch (e) {
     $("soundBody").innerHTML = empty("Could not open the sound map", e.message || String(e));
   }

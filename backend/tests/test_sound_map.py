@@ -123,6 +123,23 @@ def test_the_summary_line_is_one_line_naming_the_worst_pc():
     assert one == "Sound cuts: 1 recording, 1 min lost · D9"
 
 
+def test_the_timeline_places_pieces_gaps_and_clock_times_on_the_audio():
+    t0 = datetime(2026, 12, 1, 4, 0, tzinfo=timezone.utc)
+    pieces = [{"seq_no": 1, "duration_seconds": 60, "rms_mean": 300.0,
+               "captured_start_at": t0, "captured_end_at": t0 + timedelta(seconds=60)},
+              {"seq_no": 3, "duration_seconds": 30, "rms_mean": 0.0,
+               "captured_start_at": t0 + timedelta(seconds=200),
+               "captured_end_at": t0 + timedelta(seconds=230)}]
+    laid, audio_at = sound_map.timeline(pieces, waiting=[4])
+    assert [(q["seq_no"], q["start"], q.get("missing", False)) for q in laid] == [
+        (1, 0.0, False), (2, 60.0, True), (3, 60.0, False), (4, 90.0, True)]
+    assert audio_at(t0 + timedelta(seconds=10)) == 10
+    assert audio_at((t0 + timedelta(seconds=100)).isoformat()) == 60   # between pieces
+    assert audio_at(t0 + timedelta(seconds=215)) == 75
+    assert audio_at(t0 + timedelta(hours=1)) == 90                     # after the end
+    assert audio_at("not a time") is None
+
+
 # ============================================================ the measurement
 
 def _wav(path: Path, spans, rate=16000, channels=1, seed=1):
@@ -321,7 +338,31 @@ async def test_the_dashboard_shows_a_link_only_on_a_recording_that_lost_its_soun
         assert m["source"] == "pieces" and len(m["levels"]) == 90
         assert m["levels"][40] is None and m["levels"][0] == -40
         assert m["summary"]["worst"] == "cut" and m["words"] == "sound cut"
-        assert m["pauses"] and m["pauses"][0]["audio_seconds"] == 30
+        # The pause, one second into piece 2, is at 0:31 of the audio, in the log too.
+        assert m["pauses"] and m["pauses"][0]["audio_seconds"] == 31
+        assert [e["what"] for e in m["events"]] == ["doctor paused"]
+        assert [(p["seq_no"], p["start"], p["silent"]) for p in m["pieces"]] == [
+            (1, 0.0, False), (2, 30.0, True), (3, 60.0, False)]
+        # The recorder's log, when the recording closes: on the audio's clock.
+        async with dbs.rec.acquire() as conn:
+            first = await conn.fetchval("SELECT captured_start_at FROM segments "
+                                        "WHERE session_id = $1 AND seq_no = 1", cut)
+            await conn.execute("""
+                UPDATE sessions SET manifest = jsonb_build_object('events', jsonb_build_array(
+                    jsonb_build_object('event', 'microphone_switch', 'detail', 'now Intel',
+                                       'at', to_char(($2::timestamptz + interval '70 s')
+                                                     AT TIME ZONE 'UTC',
+                                                     'YYYY-MM-DD"T"HH24:MI:SS"Z"')),
+                    jsonb_build_object('event', 'doctor_mark', 'detail', 'Patient left',
+                                       'audio_seconds', 45.5, 'at', 'whenever'),
+                    jsonb_build_object('event', 'gate_armed', 'detail', 'server')))
+                 WHERE session_id = $1
+            """, cut, first)
+        m = await sound_map.sound_map(cut, request=None, scope=None)
+        assert [(e["what"], e["kind"]) for e in m["events"]] == [
+            ("doctor paused", "doctor"), ("Stop pressed", "doctor"), ("microphone switch", "mic")]
+        at = [e["at"] for e in m["events"]]
+        assert at[0] == 31 and at[1] == 45.5 and abs(at[2] - 70) <= 1   # clock to the second
         coarse = await sound_map.sound_map(rough, request=None, scope=None)
         assert coarse["source"] == "pieces_rms" and coarse["summary"]["lost_seconds"] == 30
         # A collector of another hospital sees nothing of it.
