@@ -1,0 +1,25 @@
+# The audit dashboard's read service: the metrics feed and, for a person
+# logged in through Cloudflare Access who is on the readers list, one
+# transcript - signed here, so the dashboard holds no key. Listens only on the
+# audit_web bridge (172.31.20.1), which exists once Docker has the network.
+[Unit]
+Description=AIMScribe audit read service (the dashboard's way to AIMScribe)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Slice=audit.slice
+User=aimscribe-audit
+EnvironmentFile=/etc/audit/agent.env
+LoadCredentialEncrypted=agent-passphrase:/etc/credstore.encrypted/audit-agent-passphrase
+ExecStart=/usr/bin/python3 /opt/aimscribe-agent/agent.py serve     --server ${AIMS_SERVER} --machine ${MACHINE_ID} --keys /etc/aimscribe-audit     --listen 172.31.20.1:7070 --access-team ${ACCESS_TEAM} --access-aud ${ACCESS_AUD}     --readers /etc/aimscribe-audit/transcript-readers.txt
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/etc/aimscribe-audit
+
+[Install]
+WantedBy=multi-user.target

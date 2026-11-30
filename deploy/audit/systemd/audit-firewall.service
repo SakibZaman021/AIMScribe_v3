@@ -1,0 +1,15 @@
+# Dibya's two Docker networks reach nothing outside themselves (no internet,
+# no AIMScribe container). Docker has to be up first: it owns DOCKER-USER.
+[Unit]
+Description=Audit compartment: no route out for its containers
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/audit-firewall
+
+[Install]
+WantedBy=multi-user.target docker.service

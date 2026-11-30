@@ -38,7 +38,17 @@ Every refused request is logged as an integrity alert; one that names an
 enrolled machine (a bad signature, another address, a replayed nonce, a
 revoked machine) is critical, which the server monitor pages to the
 administrators at once. So is a machine fetching far more audio than usual
-(AIMS_PIPELINE_AUDIO_PER_HOUR, default 300).
+(AIMS_PIPELINE_AUDIO_PER_HOUR, default 300), or reading far more transcripts
+(AIMS_PIPELINE_TRANSCRIPTS_PER_HOUR, default 60).
+
+30 Nov 2026 (the audit service):
+  - a transcript is read for a named person: GET .../transcript?viewer=<email>,
+    and the audit log keeps who;
+  - nothing moving is an alert: jobs of one kind waiting more than two hours
+    with none finished in that time ('pipeline_stalled'), or a machine with
+    work waiting that has not been seen for 30 minutes ('pipeline_machine_silent');
+  - the sweep also runs from the archive worker's pass, so jobs are queued and
+    stalls noticed while no machine is connected.
 
 Switched on with AIMS_PIPELINE=on; off, every route answers 404.
 """
@@ -82,6 +92,10 @@ LIMITS = {"transcript": 2_000_000, "ner": 1_000_000, "metrics": 256_000}
 _NONCE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 ROTATE_DOMAIN = b"AIMS-PIPELINE-ROTATE-V1\n"
 KEY_AGE_DAYS = 90
+STALL = timedelta(hours=2)                   # waiting, with nothing finished meanwhile
+SILENT = timedelta(minutes=30)               # a machine with work waiting, not seen
+STALL_ALERT_WINDOW = timedelta(hours=6)      # one alert per stall, kept current
+_VIEWER = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,189}$")
 REFUSAL_WINDOW = timedelta(hours=1)
 # Refusals that mean someone holds, or is trying, an enrolled machine's identity.
 ALARMING = {"signature", "address", "replay", "revoked"}
@@ -158,7 +172,10 @@ async def require_machine(request: Request,
         row = await conn.fetchrow("SELECT * FROM pipeline_machines WHERE machine_id = $1",
                                   machine_id)
     if row is None:
-        await _refused("unknown machine", status=401, detail="unknown machine",
+        # The caller's own address, so a machine being set up can learn what to
+        # enrol (agent.py whoami); it tells the caller nothing it did not know.
+        await _refused("unknown machine", status=401,
+                       detail=f"unknown machine (this request came from {address})",
                        address=address, machine_id=str(machine_id))
     machine = dict(row)
     if machine["revoked_at"] is not None:
@@ -262,6 +279,55 @@ def _stem(object_key: str) -> str:
     return re.sub(r"\.v\d+\.[a-z.]+$", "", name)
 
 
+async def stall_alerts() -> Dict[str, List[str]]:
+    """
+    Nothing moving, said once per stall: jobs of one kind waiting longer than
+    STALL while none of that kind finished in that time (a backfill that is
+    working through a long queue is not a stall), and a machine whose kind
+    has work waiting that has not been seen for SILENT.
+    """
+    repo = _repo()
+    async with repo._acquire() as conn:
+        stalled = await conn.fetch("""
+            SELECT j.kind, count(*) AS waiting,
+                   extract(epoch FROM now() - min(j.created_at))::int AS oldest_seconds
+              FROM pipeline_jobs j
+             WHERE j.state = 'ready' AND j.next_try_at <= now()
+             GROUP BY j.kind
+            HAVING min(j.created_at) < now() - $1::interval
+               AND NOT EXISTS (SELECT 1 FROM pipeline_jobs d
+                                WHERE d.kind = j.kind AND d.done_at > now() - $1::interval)
+        """, STALL)
+        silent = await conn.fetch("""
+            SELECT m.machine_id, m.name, m.role, m.last_seen_at
+              FROM pipeline_machines m
+             WHERE m.revoked_at IS NULL
+               AND coalesce(m.last_seen_at, m.enrolled_at) < now() - $1::interval
+               AND EXISTS (SELECT 1 FROM pipeline_jobs j
+                            WHERE j.state = 'ready' AND j.next_try_at <= now()
+                              AND j.kind = CASE m.role WHEN 'lab' THEN 'lab'
+                                                       ELSE 'compare' END)
+        """, SILENT)
+    for row in stalled:
+        await repo.alert_once(
+            alert_type="pipeline_stalled", group=f"pipeline_stalled:{row['kind']}",
+            window=STALL_ALERT_WINDOW, severity="warning",
+            detail={"kind": row["kind"], "waiting": int(row["waiting"]),
+                    "oldest_minutes": int(row["oldest_seconds"]) // 60,
+                    "fix": "the lab's GPU machine" if row["kind"] == "lab"
+                    else "the audit service's agent and model"})
+    for row in silent:
+        await repo.alert_once(
+            alert_type="pipeline_machine_silent",
+            group=f"pipeline_silent:{row['machine_id']}", window=STALL_ALERT_WINDOW,
+            severity="warning",
+            detail={"machine": row["name"], "role": row["role"],
+                    "last_seen_at": row["last_seen_at"].isoformat()
+                    if row["last_seen_at"] else None,
+                    "fix": "check that the machine's agent is running and online"})
+    return {"stalled": [r["kind"] for r in stalled], "silent": [r["name"] for r in silent]}
+
+
 async def sweep(force: bool = False) -> Dict[str, int]:
     """
     Return expired leases, queue every confirmed audio copy that has no lab job,
@@ -304,6 +370,10 @@ async def sweep(force: bool = False) -> Dict[str, int]:
                 window=timedelta(days=7), severity="warning",
                 detail={"machine": old["name"], "keys_since": old["keys_since"].isoformat(),
                         "fix": "run agent.py rotate on the machine, then approve it"})
+        try:
+            await stall_alerts()
+        except Exception as exc:                    # never stops the sweep
+            logger.warning("Could not check the pipeline for stalls: %s", exc)
         per_session: Dict[str, List[Dict[str, Any]]] = {}
         for row in candidates:
             per_session.setdefault(row["session_id"], []).append(dict(row))
@@ -738,10 +808,42 @@ async def metrics_feed(since: Optional[str] = None, limit: int = 500,
         "received_at": r["received_at"].isoformat()} for r in rows]}
 
 
+async def _check_reads(machine: Dict[str, Any]) -> None:
+    """Page the administrators when a machine reads far more transcripts than usual."""
+    try:
+        limit = int(os.getenv("AIMS_PIPELINE_TRANSCRIPTS_PER_HOUR", "60"))
+    except ValueError:
+        limit = 60
+    try:
+        async with _repo()._acquire() as conn:
+            read = await conn.fetchval("""
+                SELECT count(*) FROM audit_log WHERE event_type = 'pipeline.transcript_read'
+                   AND actor_id = $1 AND occurred_at > now() - interval '1 hour'
+            """, machine["name"])
+        if int(read) > limit:
+            await _repo().alert_once(
+                alert_type="pipeline_unusual_reads",
+                group=f"pipeline_reads:{machine['machine_id']}", window=REFUSAL_WINDOW,
+                severity="critical",
+                detail={"machine": machine["name"], "transcripts_last_hour": int(read),
+                        "limit": limit, "fix": "see who read them in the audit log; revoke "
+                                               "the machine if this is not expected"})
+    except Exception as exc:
+        logger.warning("Could not check %s's transcript reads: %s", machine["name"], exc)
+
+
 @router.get("/recordings/{rec}/transcript")
-async def recording_transcript(rec: str, machine=Depends(require_machine)):
-    """One recording's transcript, when the quality dashboard opens it. Logged."""
+async def recording_transcript(rec: str, viewer: Optional[str] = None,
+                               machine=Depends(require_machine)):
+    """
+    One recording's transcript, when a person opens it on the audit dashboard.
+    The person's email comes with the request (the agent's read service takes it
+    from their Cloudflare Access login) and is kept in the audit log.
+    """
     _role(machine, "metrics")
+    viewer = (viewer or "").strip().lower()
+    if len(viewer) > 254 or not _VIEWER.match(viewer):
+        raise HTTPException(status_code=422, detail="viewer=<the reader's email> is required")
     if not _REC.match(rec):
         raise HTTPException(status_code=404, detail="no such recording")
     async with _repo()._acquire() as conn:
@@ -755,7 +857,8 @@ async def recording_transcript(rec: str, machine=Depends(require_machine)):
         raise HTTPException(status_code=404, detail="no transcript for this recording yet")
     await _repo().audit(event_type="pipeline.transcript_read", actor_type="device",
                         actor_id=machine["name"], session_id=row["session_id"],
-                        detail={"rec": rec})
+                        detail={"rec": rec, "viewer": viewer})
+    await _check_reads(machine)
     body = row["body"]
     return {"rec": rec, "model": row["model"], "model_version": row["model_version"],
             "transcript": json.loads(body) if isinstance(body, str) else body}
@@ -782,6 +885,10 @@ async def _result_place(job: Dict[str, Any], kind: str) -> Dict[str, Any]:
 @router.get("/results/pending")
 async def results_pending(limit: int = 10, _: None = Depends(require_worker)):
     _on()
+    try:                       # the worker's pass keeps the queue and the stall alerts
+        await sweep()          # going while no machine is connected (every 30 s at most)
+    except Exception as exc:
+        logger.warning("Pipeline sweep from the worker's pass failed: %s", exc)
     limit = max(1, min(limit, 50))
     async with _repo()._acquire() as conn:
         rows = await conn.fetch("""

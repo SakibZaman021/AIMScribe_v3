@@ -1,0 +1,73 @@
+# ================================================================
+# The audit compartment (Dibya's prescription-audit service) on droplet 1.
+#
+# The owner's file: Dibya chooses only the two images, which the deploy timer
+# (audit-deploy.sh) fills in by digest after checking their signatures. Every
+# container runs inside audit.slice (1.5 vCPU, 2 GB in all) and on a network
+# with no route out (audit-firewall.sh). Nothing here can reach AIMScribe's
+# containers, files or keys; the only way to AIMScribe is the agent's read
+# service on 172.31.20.1:7070 (the dashboard) and the agent itself (the model).
+#
+#     docker compose -p audit -f /etc/audit/compose.yml --env-file /srv/audit/deploy/release.env up -d
+# ================================================================
+name: audit
+
+x-fence: &fence
+  cgroup_parent: audit.slice
+  read_only: true
+  user: "10001:10001"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 256
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+services:
+  model:
+    <<: *fence
+    image: ${MODEL_IMAGE:?the deploy timer sets MODEL_IMAGE}
+    ports: ["127.0.0.1:8000:8000"]          # the agent on this host, nobody else
+    networks: [audit_model]
+    mem_limit: 1100m
+    memswap_limit: 1100m
+    tmpfs: ["/tmp:size=128m"]
+
+  dashboard:
+    <<: *fence
+    image: ${DASHBOARD_IMAGE:?the deploy timer sets DASHBOARD_IMAGE}
+    ports: ["127.0.0.1:8080:8080"]          # cloudflared on this host, nobody else
+    networks: [audit_web]
+    mem_limit: 320m
+    memswap_limit: 320m
+    tmpfs: ["/tmp:size=64m"]
+    env_file: /etc/audit/app.env            # DATABASE_URL, AIMS_READ_URL, CF_ACCESS_*, PORT
+    volumes: ["/srv/audit/deploy/public:/run/deploy:ro"]   # status.json + recent logs
+    depends_on: [postgres]
+
+  postgres:
+    image: postgres:16.4-alpine
+    cgroup_parent: audit.slice
+    user: "70:70"                           # the image's postgres user; no root at start
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    restart: unless-stopped
+    networks: [audit_web]
+    mem_limit: 256m
+    memswap_limit: 256m
+    shm_size: 64m
+    env_file: /etc/audit/pg.env             # POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB
+    volumes: ["/srv/audit/pgdata:/var/lib/postgresql/data"]
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+networks:
+  audit_model:
+    driver_opts: {com.docker.network.bridge.name: br-audit-model}
+    ipam: {config: [{subnet: 172.31.10.0/24, gateway: 172.31.10.1}]}
+  audit_web:
+    driver_opts: {com.docker.network.bridge.name: br-audit-web}
+    ipam: {config: [{subnet: 172.31.20.0/24, gateway: 172.31.20.1}]}

@@ -34,6 +34,11 @@ What it does for every job:
     happens; reports a failure so the server retries it later.
 
     python agent.py keygen --keys /etc/aimscribe-agent      (asks for a passphrase)
+    python agent.py whoami --server ...           (the address to enrol the machine with)
+    python agent.py check-model --model-url http://127.0.0.1:8000 --inputs sample_inputs.json
+    python agent.py serve --server ... --machine <id> --keys ... --listen 172.31.20.1:7070 \\
+        --access-team <team>.cloudflareaccess.com --access-aud <AUD> --readers readers.txt
+                                  (the audit dashboard's read service: it holds no key)
     python agent.py rotate --server ... --machine <id> --keys /etc/aimscribe-agent
     python agent.py run --server https://aimscribe.iriic.uiu.ac.bd \\
         --machine <id from enrolment> --keys /etc/aimscribe-agent --role lab \\
@@ -60,6 +65,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -258,6 +264,25 @@ def _call_with_rotation(self, method: str, path: str, payload: Any = None, **kw)
 Server.call = _call_with_rotation
 
 
+def _raw(self, method: str, path: str, *, timeout: float = 60) -> requests.Response:
+    """A signed GET passed on as it came (status and body), for the read service.
+    A key change approved meanwhile (the `run` agent promotes it) is picked up."""
+    url = f"{self.base}{PREFIX}{path}"
+    response = self.http.request(method, url, headers=self._headers(method, url, b""),
+                                 timeout=timeout, verify=self.verify)
+    if (response.status_code == 401 and "does not verify" in response.text
+            and self.keys is not None):
+        if not self.keys.promote():
+            with self.keys.lock:
+                self.keys._read()             # another process switched the files
+        response = self.http.request(method, url, headers=self._headers(method, url, b""),
+                                     timeout=timeout, verify=self.verify)
+    return response
+
+
+Server.raw = _raw
+
+
 def rotation_message(machine: str, sign_hex: str, box_hex: str) -> bytes:
     """What the new signing key signs (the server checks the same bytes)."""
     return ROTATE_DOMAIN + f"{machine}\n{sign_hex}\n{box_hex}".encode("ascii")
@@ -448,6 +473,285 @@ class Job:
         self._post("metrics", data, ran["model"])
 
 
+# ---------------------------------------------------------------- setting a machine up
+
+_FROM = re.compile(r"this request came from ([0-9A-Fa-f:.]{3,45})")
+
+
+def address_from_refusal(text: str) -> Optional[str]:
+    """The address the server saw, from its answer to a machine it does not know."""
+    found = _FROM.search(text or "")
+    return found.group(1) if found else None
+
+
+def whoami(args: argparse.Namespace) -> None:
+    """Ask the server which address this machine's requests arrive from (to enrol it)."""
+    url = f"{args.server.rstrip('/')}{PREFIX}/claim"
+    headers = {"X-Pipeline-Machine": "00000000-0000-0000-0000-000000000000",
+               "X-Pipeline-Timestamp": str(int(time.time())),
+               "X-Pipeline-Nonce": secrets.token_urlsafe(24), "X-Pipeline-Signature": "AA",
+               "Content-Type": "application/json"}
+    response = requests.post(url, data=b'{"max": 1, "wait": 0}', headers=headers, timeout=30,
+                             verify=not args.insecure)
+    address = address_from_refusal(response.text)
+    if response.status_code == 404:
+        sys.exit("The pipeline is switched off on that server (404).")
+    if not address:
+        sys.exit(f"The server did not say ({response.status_code} {response.text[:200]}).")
+    print(f"address: {address}")
+    print("Enrol this machine with allowed_ips: [\"%s\"]" % address)
+
+
+def check_metrics(data: Any) -> list:
+    """What the server would refuse in a metrics answer (the same rules, said plainly)."""
+    problems = []
+    if not isinstance(data, dict):
+        return ["the answer is not a JSON object"]
+    scores = data.get("scores")
+    if not isinstance(scores, dict):
+        problems.append('"scores" is missing or not an object')
+    else:
+        if len(scores) > 200:
+            problems.append(f"{len(scores)} scores; at most 200")
+        for name, value in scores.items():
+            if not isinstance(name, str) or not name:
+                problems.append(f"score name {name!r} is not text")
+            if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                    or value != value or value in (float("inf"), float("-inf")):
+                problems.append(f"score {name!r} is {value!r}, not a number")
+    if "details" in data and data["details"] is not None and not isinstance(data["details"], dict):
+        problems.append('"details" must be an object')
+    extra = set(data) - {"scores", "details"}
+    if extra:
+        problems.append(f"fields the server does not keep: {sorted(extra)}")
+    size = len(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+    if size > 256_000:
+        problems.append(f"{size} bytes; at most 256,000")
+    return problems
+
+
+def check_model_info(info: Any, expect: Optional[str] = None) -> list:
+    problems = []
+    if not isinstance(info, dict):
+        return ["GET /v1/model did not answer a JSON object"]
+    for field in ("model", "model_version"):
+        value = info.get(field)
+        if not isinstance(value, str) or not 1 <= len(value) <= 120:
+            problems.append(f'"{field}" must be text of 1 to 120 characters')
+    weights = info.get("weights_sha256")
+    if weights is not None and not (isinstance(weights, str) and len(weights) == 64 and
+                                    all(c in "0123456789abcdef" for c in weights)):
+        problems.append('"weights_sha256" must be 64 lowercase hex characters')
+    if expect and info.get("model_version") != expect.lstrip("v"):
+        problems.append(f"model_version {info.get('model_version')!r} is not "
+                        f"{expect.lstrip('v')!r} (the release tag)")
+    return problems
+
+
+def check_model(args: argparse.Namespace) -> None:
+    """Run the sample inputs through the model; say whether the answers would be accepted."""
+    service = ModelService(args.model_url, compare_path=args.compare_path,
+                           model_path=args.model_path,
+                           token=os.getenv(args.model_token_env) if args.model_token_env else None,
+                           allow_remote=args.allow_remote_model)
+    problems = []
+    try:
+        problems += check_model_info(service.model(), args.expect_version)
+        inputs = json.loads(Path(args.inputs).read_text(encoding="utf-8"))
+        problems += check_metrics(service.compare(inputs))
+    except (RuntimeError, ValueError, OSError, requests.RequestException) as exc:
+        problems.append(str(exc))
+    if problems:
+        print("NOT ACCEPTED:")
+        for p in problems:
+            print("  -", p)
+        sys.exit(1)
+    print("OK: the model's answers are in the agreed format.")
+
+
+# ---------------------------------------------------------------- the read service
+
+class AccessToken:
+    """
+    A Cloudflare Access login, checked here rather than trusted: RS256 signature
+    by the team's published keys, the application's audience, the team as
+    issuer, and the time. Gives the person's email.
+    """
+
+    def __init__(self, team: str, audience: str, fetch=None, now=time.time) -> None:
+        self.team = team.strip().rstrip("/").removeprefix("https://")
+        self.audience, self.now = audience, now
+        self.fetch = fetch or (lambda url: requests.get(url, timeout=15).json())
+        self.keys: Dict[str, Any] = {}
+        self.fetched = 0.0
+        self.lock = threading.Lock()
+
+    def _key(self, kid: str):
+        from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
+        with self.lock:
+            age = self.now() - self.fetched
+            # the team's keys rotate: fetched again every 10 minutes, and at once (at
+            # most every 30 s) for a key id not seen yet
+            if not self.keys or age > 600 or (kid not in self.keys and age > 30):
+                found = self.fetch(f"https://{self.team}/cdn-cgi/access/certs")
+                self.keys = {}
+                for jwk in found.get("keys", []):
+                    if jwk.get("kty") == "RSA" and jwk.get("kid"):
+                        n = int.from_bytes(_b64(jwk["n"]), "big")
+                        e = int.from_bytes(_b64(jwk["e"]), "big")
+                        self.keys[jwk["kid"]] = RSAPublicNumbers(e, n).public_key()
+                self.fetched = self.now()
+            return self.keys.get(kid)
+
+    def email(self, token: str) -> str:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
+        try:
+            head_b64, body_b64, sig_b64 = (token or "").split(".")
+            head = json.loads(_b64(head_b64))
+            claims = json.loads(_b64(body_b64))
+            signature = _b64(sig_b64)
+        except (ValueError, TypeError):
+            raise PermissionError("not a Cloudflare Access token")
+        if head.get("alg") != "RS256":
+            raise PermissionError("the token is not signed with RS256")
+        key = self._key(str(head.get("kid")))
+        if key is None:
+            raise PermissionError("the token's signing key is not the team's")
+        try:
+            key.verify(signature, f"{head_b64}.{body_b64}".encode("ascii"),
+                       padding.PKCS1v15(), hashes.SHA256())
+        except InvalidSignature:
+            raise PermissionError("the token's signature does not verify")
+        now = self.now()
+        if not isinstance(claims.get("exp"), (int, float)) or claims["exp"] < now - 60:
+            raise PermissionError("the login has expired")
+        if isinstance(claims.get("nbf"), (int, float)) and claims["nbf"] > now + 60:
+            raise PermissionError("the token is not valid yet")
+        audience = claims.get("aud")
+        audiences = audience if isinstance(audience, list) else [audience]
+        if self.audience not in audiences:
+            raise PermissionError("the token is for another application")
+        if claims.get("iss") != f"https://{self.team}":
+            raise PermissionError("the token is from another team")
+        email = str(claims.get("email") or "").strip().lower()
+        if "@" not in email:
+            raise PermissionError("the token names no email")
+        return email
+
+
+def _b64(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def readers(path: Path) -> set:
+    """The transcript readers: one email a line, # for notes. Read at each request."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return set()
+    return {ln.split("#", 1)[0].strip().lower() for ln in lines} - {""}
+
+
+_REC = re.compile(r"^/v1/recordings/(rec_[0-9a-f]{32})/transcript$")
+_SINCE = re.compile(r"^[0-9T:.+\-Z ]{4,40}$")
+
+
+def make_read_service(server: Server, token: AccessToken, readers_file: Path):
+    """The dashboard's only way to AIMScribe: two reads, signed here; it holds no key."""
+    from http.server import BaseHTTPRequestHandler
+    from urllib.parse import parse_qs, quote, urlencode
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "aimscribe-read"
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, status: int, body: Any = None, raw: Optional[bytes] = None) -> None:
+            data = raw if raw is not None else json.dumps(body, ensure_ascii=False).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _upstream(self, path: str) -> None:
+            try:
+                answer = server.raw("GET", path)
+            except requests.RequestException as exc:
+                self._send(502, {"detail": f"AIMScribe not reached: {type(exc).__name__}"})
+                return
+            self._send(answer.status_code, raw=answer.content)
+
+        def do_GET(self):
+            parts = urlsplit(self.path)
+            if parts.path == "/v1/health":
+                try:
+                    probe = server.raw("GET", "/metrics?limit=1&since=" +
+                                       quote(time.strftime("%Y-%m-%dT%H:%M:%S+00:00",
+                                                           time.gmtime())))
+                    reachable = probe.status_code == 200
+                except requests.RequestException:
+                    reachable = False
+                self._send(200, {"machine": server.machine,
+                                 "server": "reachable" if reachable else "unreachable"})
+                return
+            if parts.path == "/v1/metrics":
+                query = {k: v[0] for k, v in parse_qs(parts.query).items()}
+                if "since" in query:       # an unencoded +06:00 arrives as a space
+                    query["since"] = query["since"].replace(" ", "+")
+                out = {}
+                if "since" in query:
+                    if not _SINCE.match(query["since"]):
+                        self._send(400, {"detail": "since must be an ISO time"})
+                        return
+                    out["since"] = query["since"]
+                if "limit" in query:
+                    if not query["limit"].isdigit() or not 1 <= int(query["limit"]) <= 2000:
+                        self._send(400, {"detail": "limit is 1 to 2000"})
+                        return
+                    out["limit"] = query["limit"]
+                self._upstream("/metrics" + (f"?{urlencode(out)}" if out else ""))
+                return
+            found = _REC.match(parts.path)
+            if found:
+                try:
+                    email = token.email(self.headers.get("Cf-Access-Jwt-Assertion", ""))
+                except PermissionError as exc:
+                    self._send(401, {"detail": str(exc)})
+                    return
+                except (requests.RequestException, ValueError) as exc:
+                    self._send(502, {"detail": f"Cloudflare's keys not reached: {exc}"})
+                    return
+                if email not in readers(readers_file):
+                    log.warning("Transcript refused: %s is not a reader", email)
+                    self._send(403, {"detail": "you are not on the transcript readers list; "
+                                               "ask the AIMScribe owner"})
+                    return
+                log.info("Transcript %s read by %s", found.group(1), email)
+                self._upstream(f"/recordings/{found.group(1)}/transcript?"
+                               f"{urlencode({'viewer': email})}")
+                return
+            self._send(404, {"detail": "not here"})
+
+    return Handler
+
+
+def serve(args: argparse.Namespace) -> None:
+    from http.server import ThreadingHTTPServer
+    keys = Keys(Path(args.keys), passphrase(), allow_plain=args.allow_plain_keys)
+    server = Server(args.server, args.machine, keys, verify_tls=not args.insecure)
+    host, _, port = args.listen.rpartition(":")
+    handler = make_read_service(server, AccessToken(args.access_team, args.access_aud),
+                                Path(args.readers))
+    http = ThreadingHTTPServer((host.strip("[]"), int(port)), handler)
+    log.info("Read service on %s for machine %s", args.listen, args.machine)
+    http.serve_forever()
+
+
 # ---------------------------------------------------------------- the loop
 
 def run(args: argparse.Namespace) -> None:
@@ -522,12 +826,42 @@ def main(argv=None) -> None:
     r.add_argument("--insecure", action="store_true", help="tests only: skip TLS checks")
     r.add_argument("--allow-plain-keys", action="store_true",
                    help="tests only: accept unencrypted keys")
+    w = sub.add_parser("whoami", help="the address the server sees this machine call from")
+    w.add_argument("--server", required=True)
+    w.add_argument("--insecure", action="store_true", help="tests only: skip TLS checks")
+    c = sub.add_parser("check-model", help="run sample inputs through a metrics model and "
+                                           "check its answers against the agreed format")
+    c.add_argument("--model-url", required=True)
+    c.add_argument("--inputs", required=True, help="a sample inputs JSON (sample_inputs.json)")
+    c.add_argument("--expect-version", help="the release tag the model must report")
+    c.add_argument("--compare-path", default="/v1/compare")
+    c.add_argument("--model-path", default="/v1/model")
+    c.add_argument("--model-token-env")
+    c.add_argument("--allow-remote-model", action="store_true")
+    v = sub.add_parser("serve", help="the audit dashboard's read service (metrics feed and "
+                                     "transcripts, for people logged in through Cloudflare Access)")
+    v.add_argument("--server", required=True)
+    v.add_argument("--machine", required=True)
+    v.add_argument("--keys", required=True)
+    v.add_argument("--listen", required=True, help="address:port, e.g. 172.31.20.1:7070")
+    v.add_argument("--access-team", required=True, help="<team>.cloudflareaccess.com")
+    v.add_argument("--access-aud", required=True, help="the Access application's AUD tag")
+    v.add_argument("--readers", required=True, help="file: one transcript reader's email a line")
+    v.add_argument("--insecure", action="store_true", help="tests only: skip TLS checks")
+    v.add_argument("--allow-plain-keys", action="store_true",
+                   help="tests only: accept unencrypted keys")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.action == "keygen":
         keygen(Path(args.keys), plain=args.no_passphrase)
     elif args.action == "rotate":
         rotate(args)
+    elif args.action == "whoami":
+        whoami(args)
+    elif args.action == "check-model":
+        check_model(args)
+    elif args.action == "serve":
+        serve(args)
     else:
         run(args)
 

@@ -192,7 +192,8 @@ async def test_a_job_goes_from_audio_to_metrics(world):
     feed = await metrics.call("GET", "/metrics")
     assert any(r["rec"] == job["rec"] and r["metrics"] == METRICS
                for r in feed.json()["results"])
-    text = await metrics.call("GET", f"/recordings/{job['rec']}/transcript")
+    text = await metrics.call("GET", f"/recordings/{job['rec']}/transcript"
+                                     f"?viewer=reviewer@uiu.ac.bd")
     assert text.json()["transcript"]["text"] == TRANSCRIPT["text"]
 
     pending = await pipeline.results_pending(limit=50, _=None)
@@ -437,3 +438,117 @@ def test_the_agent_and_the_server_agree_on_the_key_change_proof():
         pipeline.rotation_message(m, sign_hex, box_hex)
     assert agent.ROTATE_DOMAIN == pipeline.ROTATE_DOMAIN
     assert agent.SIGNATURE_DOMAIN == pipeline.SIGNATURE_DOMAIN
+
+
+# ---- the audit service (30 Nov 2026): named reads, stall alerts, whoami ----
+
+async def _transcribed(world, lab):
+    """A recording with the lab's transcript and NER accepted."""
+    _, _, job = await _claimed(world, lab)
+    for kind, data in (("transcript", TRANSCRIPT), ("ner", NER)):
+        answer = await lab.call("POST", f"/jobs/{job['job_id']}/results/{kind}",
+                                _result(job, data))
+        assert answer.status_code == 200, answer.text
+    return job
+
+
+async def test_a_transcript_is_read_only_for_a_named_person_and_logged(world):
+    lab, metrics = await world.enrol("lab"), await world.enrol("metrics")
+    job = await _transcribed(world, lab)
+    url = f"/recordings/{job['rec']}/transcript"
+    for bad in ("", "?viewer=", "?viewer=nobody", "?viewer=a%20b@x"):
+        refused = await metrics.call("GET", url + bad)
+        assert refused.status_code == 422, (bad, refused.text)
+    ok = await metrics.call("GET", url + "?viewer=Reviewer@UIU.ac.bd")
+    assert ok.status_code == 200, ok.text
+    assert (await lab.call("GET", url + "?viewer=x@uiu.ac.bd")).status_code == 403
+    async with world.dbs.rec.acquire() as conn:
+        rows = await conn.fetch("SELECT detail FROM audit_log WHERE event_type = "
+                                "'pipeline.transcript_read'")
+    details = [json.loads(r["detail"]) if isinstance(r["detail"], str) else r["detail"]
+               for r in rows]
+    assert {"rec": job["rec"], "viewer": "reviewer@uiu.ac.bd"} in details
+
+
+async def test_reading_far_more_transcripts_than_usual_pages_the_administrators(world,
+                                                                               monkeypatch):
+    lab, metrics = await world.enrol("lab"), await world.enrol("metrics")
+    job = await _transcribed(world, lab)
+    monkeypatch.setenv("AIMS_PIPELINE_TRANSCRIPTS_PER_HOUR", "2")
+    for _ in range(3):
+        answer = await metrics.call("GET", f"/recordings/{job['rec']}/transcript"
+                                           f"?viewer=reviewer@uiu.ac.bd")
+        assert answer.status_code == 200
+    assert any(a["severity"] == "critical"
+               for a in await _alerts(world, "pipeline_unusual_reads"))
+
+
+async def _clear_queue(world):
+    async with world.dbs.rec.acquire() as conn:      # other tests' jobs aside
+        await conn.execute("UPDATE pipeline_jobs SET state = 'parked' WHERE state IN "
+                           "('ready', 'leased')")
+        await conn.execute("UPDATE pipeline_jobs SET done_at = now() - interval '1 day' "
+                           "WHERE done_at IS NOT NULL")
+        await conn.execute("UPDATE pipeline_machines SET revoked_at = now() "
+                           "WHERE revoked_at IS NULL")
+        await conn.execute("DELETE FROM integrity_alerts WHERE alert_type IN "
+                           "('pipeline_stalled', 'pipeline_machine_silent')")
+
+
+async def test_nothing_moving_for_two_hours_is_an_alert_but_a_long_queue_is_not(world):
+    await _clear_queue(world)
+    sid, _ = await world.recording()
+    await pipeline.sweep(force=True)
+    async with world.dbs.rec.acquire() as conn:
+        await conn.execute("UPDATE pipeline_jobs SET created_at = now() - interval '3 hours' "
+                           "WHERE session_id = $1", sid)
+    found = await pipeline.stall_alerts()
+    assert found["stalled"] == ["lab"]
+    stalled = await _alerts(world, "pipeline_stalled")
+    assert len(stalled) == 1 and stalled[0]["severity"] == "warning"
+
+    # a lab job finished an hour ago: the queue is moving, just long
+    await _clear_queue(world)
+    old, _ = await world.recording()
+    busy, _ = await world.recording()
+    await pipeline.sweep(force=True)
+    async with world.dbs.rec.acquire() as conn:
+        await conn.execute("UPDATE pipeline_jobs SET created_at = now() - interval '3 hours' "
+                           "WHERE session_id = $1", old)
+        await conn.execute("UPDATE pipeline_jobs SET state = 'done', done_at = now() - "
+                           "interval '1 hour' WHERE session_id = $1", busy)
+    assert (await pipeline.stall_alerts())["stalled"] == []
+
+
+async def test_a_machine_with_work_waiting_that_is_not_seen_is_an_alert(world):
+    await _clear_queue(world)
+    lab = await world.enrol("lab")
+    await world.recording()
+    await pipeline.sweep(force=True)
+    assert (await pipeline.stall_alerts())["silent"] == []      # just enrolled
+    async with world.dbs.rec.acquire() as conn:
+        await conn.execute("UPDATE pipeline_machines SET enrolled_at = now() - interval "
+                           "'2 hours', last_seen_at = now() - interval '45 minutes' "
+                           "WHERE machine_id = $1", uuid.UUID(lab.id))
+    found = await pipeline.stall_alerts()
+    assert len(found["silent"]) == 1
+    assert (await lab.call("POST", "/claim", {"max": 1, "wait": 0})).status_code == 200
+    await _clear_queue(world)
+
+
+async def test_the_workers_pass_queues_jobs_with_no_machine_connected(world):
+    sid, _ = await world.recording()
+    pipeline._last_sweep = 0.0
+    await pipeline.results_pending(limit=10, _=None)
+    async with world.dbs.rec.acquire() as conn:
+        queued = await conn.fetchval("SELECT count(*) FROM pipeline_jobs WHERE kind = 'lab' "
+                                     "AND session_id = $1", sid)
+    assert queued == 1
+
+
+async def test_an_unknown_machine_learns_the_address_it_calls_from(world):
+    stranger = Machine(world.client, str(uuid.uuid4()), Ed25519PrivateKey.generate())
+    answer = await stranger.call("POST", "/claim", {"max": 1, "wait": 0})
+    assert answer.status_code == 401
+    assert "this request came from 127.0.0.1" in answer.json()["detail"]
+    assert agent.address_from_refusal(answer.text) == "127.0.0.1"
