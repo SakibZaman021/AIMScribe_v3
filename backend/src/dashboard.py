@@ -700,6 +700,7 @@ async def recordings(from_date: Optional[str] = Query(None, alias="from"),
                      find: Optional[str] = None,
                      shift: Optional[str] = None,
                      limit: int = 100,
+                     request: Request = None,
                      _: None = Depends(require_viewer),
                      scope: Any = Depends(collectors.hospital_scope)):
     """
@@ -820,10 +821,32 @@ async def recordings(from_date: Optional[str] = Query(None, alias="from"),
                     "start_seconds": p["start_seconds"], "end_seconds": p["end_seconds"]})
 
     times = await _cmed_message_times(rows)
-    return {"count": len(rows),
-            "recordings": [{**_recording_row(r), "files": parts.get(r["session_id"], []),
-                            **times.get(r["session_id"], {})}
-                           for r in rows]}
+    listed = [{**_recording_row(r), "files": parts.get(r["session_id"], []),
+               **times.get(r["session_id"], {})} for r in rows]
+    if await is_collector(request):
+        listed = [for_collector(r) for r in listed]
+    return {"count": len(rows), "recordings": listed}
+
+
+async def is_collector(request: Any) -> bool:
+    """1 Dec 2026: is this a data collector signed in to the portal?"""
+    if not isinstance(request, Request) or request.headers.get("x-admin-key"):
+        return False
+    import portal
+    person = await portal.person_for(request)
+    return person is not None and person.role == "collector"
+
+
+def for_collector(row: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    1 Dec 2026 (the owner): a data collector sees that a recording exists and
+    what to fix, never how long it ran or what is in it - no length, no pause
+    minutes, no place in the audio, no sound map. Their alerts are unchanged.
+    """
+    return {**row, "minutes": None, "paused_minutes": None, "sound": None,
+            "pause_list": [{"at": p.get("at"), "open": p.get("open")}
+                           for p in row.get("pause_list") or []],
+            "doctor_log": [{**e, "audio_seconds": None} for e in row.get("doctor_log") or []]}
 
 
 # ============================================================

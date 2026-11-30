@@ -445,6 +445,31 @@ async def test_the_dashboard_shows_a_link_only_on_a_recording_that_lost_its_soun
                                       "words": "no sound at all", "measured": False}
         silent = await dashboard.recordings(patient_id=patient, state="no_sound", scope=None)
         assert {r["session_id"] for r in silent["recordings"]} == {mute, hum}
+        # 1 Dec 2026: a data collector sees no length, no place in the audio and
+        # no sound map - only that the recording exists and what to fix.
+        import portal
+        from starlette.requests import Request as StarletteRequest
+        collector = SimpleNamespace(role="collector", email="dc@example.test", place_id=None)
+        real_person_for = portal.person_for
+
+        async def as_collector(request):
+            return collector
+
+        portal.person_for = as_collector
+        try:
+            asked = StarletteRequest({"type": "http", "method": "GET", "headers": [],
+                                      "query_string": b""})
+            seen = await dashboard.recordings(patient_id=patient, request=asked, scope=None)
+            for r in seen["recordings"]:
+                assert r["minutes"] is None and r["sound"] is None
+                assert r["paused_minutes"] is None
+                assert all(p.get("minutes") is None for p in r["pause_list"])
+                assert all(e["audio_seconds"] is None for e in r["doctor_log"])
+            with pytest.raises(Exception) as refused:
+                await sound_map.sound_map(cut, request=asked, scope=None)
+            assert getattr(refused.value, "status_code", None) == 403
+        finally:
+            portal.person_for = real_person_for
         only = await dashboard.recordings(patient_id=patient, state="sound_cut", scope=None)
         assert {r["session_id"] for r in only["recordings"]} == {cut, rough}
         facets = await dashboard.recording_facets(scope=None)
