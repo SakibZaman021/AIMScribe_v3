@@ -664,15 +664,11 @@ label.search input { min-width: 18rem; }
   --sm-panel: #16211f; --sm-green: #4fbfae;
 }
 .sounddlg-in { padding: 18px 20px 20px; display: grid; gap: 12px; }
+.sounddlg-in > * { min-width: 0; }
+.smbox, .smscroll { min-width: 0; max-width: 100%; }
 .sounddlg-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .sounddlg-head h2 { margin: 0; font-size: 17px; }
 .sounddlg .sub2 { color: var(--sm-muted); }
-.smstrip { display: flex; flex-wrap: wrap; gap: 6px 20px; font: 13.5px var(--mono);
-  font-variant-numeric: tabular-nums; }
-.smstrip b { font-weight: 600; }
-.smlost { font: 14px var(--mono); color: var(--sm-red); margin: 6px 0 10px; }
-.smlost b { font-weight: 700; }
-.smok { font: 13px var(--mono); color: var(--sm-green); margin: 6px 0 10px; }
 .smbad { color: var(--sm-red); font-style: normal; }
 .smbox { position: relative; }
 .smscroll { overflow-x: auto; }
@@ -731,3 +727,61 @@ label.search input { min-width: 18rem; }
 /* The Microphone cell: the link on its own line, under the microphone tag. */
 .soundline { display: block; margin-top: 4px; }
 a.soundlink { cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+
+/* 1 Dec 2026, later: one way to read every map - verdict, chips, chart, what happened, log. */
+.smverdict { display: flex; align-items: flex-start; gap: 10px; font-size: 16px; font-weight: 600;
+  line-height: 1.4; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--sm-line); }
+.smverdict .smicon { font-size: 15px; line-height: 1.55; }
+.smverdict.bad { border-color: color-mix(in srgb, var(--sm-red) 45%, var(--sm-line)); }
+.smverdict.warn { border-color: color-mix(in srgb, var(--sm-amber) 45%, var(--sm-line)); }
+.smverdict.good { border-color: color-mix(in srgb, var(--sm-green) 45%, var(--sm-line)); }
+.smverdict-note { font-size: 13px; color: var(--sm-muted); margin: 6px 2px 0; }
+.smverdict-note.live { color: var(--sm-green); font-weight: 500; }
+.smchips { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 6px; }
+.smchip { display: inline-flex; align-items: center; gap: 7px; font: 12.5px var(--mono);
+  padding: 5px 10px; border-radius: 999px; border: 1px solid var(--sm-line);
+  background: transparent; color: var(--sm-ink); cursor: pointer; }
+.smchip b { font-weight: 600; }
+.smchip span { color: var(--sm-muted); font-variant-numeric: tabular-nums; }
+.smchip:hover, .smchip:focus-visible { border-color: var(--sm-muted); outline: none; }
+.smchip[aria-pressed="true"] { border-color: var(--sm-ink); box-shadow: inset 0 0 0 1px var(--sm-ink); }
+.sw.start { background: var(--sm-red); opacity: .45; }
+.sw.tick.silent { background: var(--sm-red); width: 3px; }
+.smrun, .smline, .smquiet { transition: opacity .15s; }
+.smsvg.focused .smrun { opacity: .05; }
+.smsvg.focused:not(.f-sound):not(.f-quiet) .smline { opacity: .45; }
+.smsvg.f-red .smrun.cut, .smsvg.f-red .smrun.end { opacity: .5; }
+.smsvg.f-short .smrun.short { opacity: .6; }
+.smsvg.f-gate .smrun.gate { opacity: .7; }
+.smsvg.f-start .smrun.start { opacity: .45; }
+.smsvg.f-quiet .smquiet { opacity: .75; }
+.smsvg.f-sound .smline { stroke-width: 2.2; }
+.smwhat { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 14px; table-layout: fixed; }
+.smwhat th:nth-child(1) { width: 104px; }
+.smwhat th:nth-child(2) { width: 64px; }
+.smwhat th:nth-child(3) { width: 168px; }
+.smwhat td.cause { overflow-wrap: anywhere; white-space: normal; }
+.smwhat th { text-align: left; font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em;
+  color: var(--sm-muted); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid var(--sm-line); }
+.smwhat td { padding: 7px 8px; border-bottom: 1px solid var(--sm-line); vertical-align: top; }
+.smwhat td b { font: 600 12.5px var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.smwhat td:nth-child(2) { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.smwhat td .sw { margin-right: 7px; vertical-align: 0; }
+.smwhat td.cause { color: var(--sm-muted); }
+.smwhat tbody tr { cursor: pointer; }
+.smwhat tbody tr:hover, .smwhat tbody tr:focus-visible { background: var(--surface-2); outline: none; }
+.smlog summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.smlogkey { display: inline-flex; flex-wrap: wrap; gap: 4px 12px; font: 400 12px var(--mono); color: var(--sm-muted); }
+.smlogkey .dia { margin: 0 6px 0 2px; }
+.smlog li.smgroup { display: block; cursor: default; font-size: 11.5px; text-transform: uppercase;
+  letter-spacing: .05em; color: var(--sm-muted); font-weight: 600; padding: 10px 6px 3px; }
+.smlog li.smgroup:hover { background: none; }
+.smlog b.times { font: 600 11.5px var(--mono); color: var(--sm-muted); margin-left: 2px; }
+@media (prefers-reduced-motion: reduce) { .smrun, .smline, .smquiet { transition: none; } }
+@media (max-width: 640px) {
+  .smwhat { table-layout: auto; }
+  .smwhat thead { display: none; }
+  .smwhat tr { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; padding: 6px 0; }
+  .smwhat td { border: 0; padding: 2px 6px; }
+  .smwhat td.cause { grid-column: 1 / -1; }
+}

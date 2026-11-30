@@ -138,6 +138,34 @@ def test_the_timeline_places_pieces_gaps_and_clock_times_on_the_audio():
     assert audio_at(t0 + timedelta(seconds=215)) == 75
     assert audio_at(t0 + timedelta(hours=1)) == 90                     # after the end
     assert audio_at("not a time") is None
+    # When the audio began and ended: a log entry outside is "before" / "after".
+    assert audio_at.began == t0 and audio_at.ended == t0 + timedelta(seconds=230)
+
+
+@pytest.mark.asyncio
+async def test_log_entries_before_and_after_the_audio_are_not_put_at_its_ends():
+    t0 = datetime(2026, 12, 1, 4, 0, tzinfo=timezone.utc)
+    pieces = [{"seq_no": 1, "duration_seconds": 60, "rms_mean": 300.0,
+               "captured_start_at": t0, "captured_end_at": t0 + timedelta(seconds=60)}]
+    _, audio_at = sound_map.timeline(pieces)
+
+    class NoRows:
+        async def fetch(self, *a, **k):
+            return []
+
+    def at(sec):
+        return (t0 + timedelta(seconds=sec)).isoformat()
+
+    manifest = {"events": [
+        {"event": "microphone", "detail": "Jabra", "at": at(-20)},
+        {"event": "microphone_switch", "detail": "now Intel", "at": at(30)},
+        {"event": "doctor_mark", "detail": "Patient left", "at": at(-99), "audio_seconds": 12},
+        {"event": "session_unconfirmed", "detail": "", "at": at(300)}]}
+    events, _ = await sound_map._log(NoRows(), {"session_id": "S", "manifest": manifest,
+                                                "cmed_code": None}, audio_at)
+    assert [(e["what"], e["phase"]) for e in events] == [
+        ("microphone", "before"), ("Stop pressed", "during"),
+        ("microphone switch", "during"), ("not confirmed", "after")]
 
 
 # ============================================================ the measurement
@@ -399,6 +427,24 @@ async def test_the_dashboard_shows_a_link_only_on_a_recording_that_lost_its_soun
         assert rows[cut]["sound"]["words"] == "0:30 cut" and rows[cut]["sound"]["measured"]
         assert rows[rough]["sound"] == {"worst": "cut", "lost_seconds": 30, "first_lost_at": None,
                                         "words": "about 0:30 cut", "measured": False}
+        # 1 Dec 2026: no sound at all shows too, in red - measured, or from the
+        # pieces when every one is below the recorder's line (a hum of 0.4 too).
+        mute = await a_session(dbs.repo, device, opened_ago=timedelta(minutes=17))
+        hum = await a_session(dbs.repo, device, opened_ago=timedelta(minutes=16))
+        async with dbs.rec.acquire() as conn:
+            for sid in (mute, hum):
+                await conn.execute("UPDATE sessions SET patient_id = $2 WHERE session_id = $1",
+                                   sid, patient)
+            await _pieces(conn, mute, [0.0, 0.0])
+            await _pieces(conn, hum, [0.4, 0.0])
+            await sound_map.save(conn, mute, track(("z", 60)), "pieces")
+        listed = await dashboard.recordings(patient_id=patient, scope=None)
+        rows = {r["session_id"]: r for r in listed["recordings"]}
+        assert rows[mute]["sound"]["words"] == "no sound at all" and rows[mute]["sound"]["measured"]
+        assert rows[hum]["sound"] == {"worst": "no_sound", "lost_seconds": 0, "first_lost_at": None,
+                                      "words": "no sound at all", "measured": False}
+        silent = await dashboard.recordings(patient_id=patient, state="no_sound", scope=None)
+        assert {r["session_id"] for r in silent["recordings"]} == {mute, hum}
         only = await dashboard.recordings(patient_id=patient, state="sound_cut", scope=None)
         assert {r["session_id"] for r in only["recordings"]} == {cut, rough}
         facets = await dashboard.recording_facets(scope=None)
