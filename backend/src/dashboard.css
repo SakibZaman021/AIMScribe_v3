@@ -642,48 +642,92 @@ label.search input { min-width: 18rem; }
 .teamtiles .t-value { font-size: 24px; margin-top: 2px; }
 .teamtiles .t-label { color: var(--ink); }
 
-/* 1 Dec 2026: the sound map pop-up (dashboard.js soundMapHtml), as in the design. */
-.sounddlg { width: min(980px, calc(100vw - 32px)); }
-.sounddlg-in { padding: 18px 20px 20px; display: grid; gap: 10px; }
+/* 1 Dec 2026: the sound map pop-up (dashboard.js soundMapHtml), drawn as in the
+   design page, with its own palette. The page allows no inline styles (CSP
+   style-src 'self'), so every colour is a class here. */
+.sounddlg {
+  --sm-sound: #2f5fa8; --sm-quiet: #b9c6c3; --sm-gate: #8c9a97; --sm-amber: #b7791f;
+  --sm-red: #b3261e; --sm-line: #d3dedb; --sm-muted: #5a6b68; --sm-ink: #13201e;
+  --sm-panel: #ffffff; --sm-green: #0e6f63;
+  width: min(980px, calc(100vw - 32px)); background: var(--sm-panel); color: var(--sm-ink);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .sounddlg {
+    --sm-sound: #79a6ee; --sm-quiet: #3d4d4a; --sm-gate: #75857f; --sm-amber: #e0a84a;
+    --sm-red: #f07167; --sm-line: #2a3a37; --sm-muted: #9aaca8; --sm-ink: #e4eeec;
+    --sm-panel: #16211f; --sm-green: #4fbfae;
+  }
+}
+:root[data-theme="dark"] .sounddlg {
+  --sm-sound: #79a6ee; --sm-quiet: #3d4d4a; --sm-gate: #75857f; --sm-amber: #e0a84a;
+  --sm-red: #f07167; --sm-line: #2a3a37; --sm-muted: #9aaca8; --sm-ink: #e4eeec;
+  --sm-panel: #16211f; --sm-green: #4fbfae;
+}
+.sounddlg-in { padding: 18px 20px 20px; display: grid; gap: 12px; }
 .sounddlg-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .sounddlg-head h2 { margin: 0; font-size: 17px; }
-.smstrip { display: flex; flex-wrap: wrap; gap: 6px 22px; font: 13.5px var(--mono); font-variant-numeric: tabular-nums; }
+.sounddlg .sub2 { color: var(--sm-muted); }
+.smstrip { display: flex; flex-wrap: wrap; gap: 6px 20px; font: 13.5px var(--mono);
+  font-variant-numeric: tabular-nums; }
 .smstrip b { font-weight: 600; }
-.smlost { font: 13.5px var(--mono); color: var(--bad-ink); }
+.smlost { font: 14px var(--mono); color: var(--sm-red); margin: 6px 0 10px; }
 .smlost b { font-weight: 700; }
-.smok { font: 13px var(--mono); color: var(--good-ink); }
-.smbad { color: var(--bad-ink); font-style: normal; }
-.smbox { position: relative; overflow-x: auto; }
+.smok { font: 13px var(--mono); color: var(--sm-green); margin: 6px 0 10px; }
+.smbad { color: var(--sm-red); font-style: normal; }
+.smbox { position: relative; }
+.smscroll { overflow-x: auto; }
 .smsvg { width: 100%; min-width: 600px; height: auto; display: block; user-select: none; }
 .smsvg text { font-family: var(--mono); }
-.smgrid { stroke: var(--line); stroke-width: 1; }
-.smaxis { fill: var(--muted); font-size: 11px; }
-.smquiet { fill: var(--surface-3); opacity: .8; }
-.smfloor { stroke: var(--bad); stroke-width: 1; stroke-dasharray: 4 3; }
-.smfloortxt { fill: var(--bad); font-size: 11px; }
-.smrun.gate { fill: var(--muted); opacity: .35; }
-.smrun.short { fill: var(--warn); opacity: .32; }
-.smrun.cut, .smrun.end, .smrun.start { fill: var(--bad); opacity: .24; }
-.smline { fill: none; stroke: var(--info); stroke-width: 1.3; stroke-linejoin: round; }
-.smcut { fill: var(--bad); font-size: 11.5px; font-weight: 600; }
-.smpiece { stroke: var(--ink-2); stroke-width: 1.2; }
-.smpiece.silent { stroke: var(--bad); stroke-width: 2; }
-.smmiss { stroke: var(--bad); stroke-width: 2; fill: none; }
-.smhov { fill: var(--ink); opacity: .12; pointer-events: none; }
-.smtip { position: absolute; pointer-events: none; background: var(--ink); color: var(--bg);
-  font: 12px/1.45 var(--mono); padding: 6px 9px; border-radius: 6px; max-width: 360px;
-  transform: translate(-50%, calc(-100% - 12px)); box-shadow: 0 6px 18px rgba(0, 0, 0, .3); z-index: 2; }
+.smgrid { stroke: var(--sm-line); stroke-width: 1; }
+.smaxis { fill: var(--sm-muted); font-size: 11px; }
+.smquiet { fill: var(--sm-quiet); opacity: .35; }
+.smfloor { stroke: var(--sm-red); stroke-width: 1; stroke-dasharray: 4 3; }
+.smfloortxt { fill: var(--sm-red); font-size: 11px; }
+.smrun.gate { fill: var(--sm-gate); opacity: .35; }
+.smrun.short { fill: var(--sm-amber); opacity: .3; }
+.smrun.cut, .smrun.end, .smrun.start { fill: var(--sm-red); opacity: .22; }
+.smline { fill: none; stroke: var(--sm-sound); stroke-width: 1.3; stroke-linejoin: round; }
+.smcut { fill: var(--sm-red); font-size: 11.5px; font-weight: 500; }
+.smpiece { stroke: var(--sm-muted); stroke-width: 1.2; }
+.smpiece.silent { stroke: var(--sm-red); stroke-width: 2; }
+.smmiss { stroke: var(--sm-red); stroke-width: 2; fill: none; }
+.smdia.doctor { fill: var(--sm-amber); }
+.smdia.mic { fill: var(--sm-sound); }
+.smdia.cmed { fill: var(--sm-green); }
+.smdia.alert { fill: var(--sm-red); }
+.smhit { touch-action: none; cursor: crosshair; }
+.smhov { fill: var(--sm-ink); opacity: .12; pointer-events: none; }
+.smtip { position: absolute; pointer-events: none; background: var(--sm-ink); color: var(--sm-panel);
+  font: 12px/1.45 var(--mono); padding: 6px 9px; border-radius: 4px; width: max-content;
+  max-width: 340px; transform: translate(-50%, calc(-100% - 10px)); z-index: 3;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, .25); }
+.smtip.below { transform: translate(-50%, 16px); }
 .smtip .smbad { color: #ff9a9a; }
-.smkey { display: flex; flex-wrap: wrap; gap: 6px 16px; font: 12px var(--mono); color: var(--ink-2); }
-.smkey i, .smlog i.dia { display: inline-block; width: 13px; height: 9px; border-radius: 2px; margin-right: 6px; vertical-align: 0; }
-.smkey i.q { background: var(--surface-3); border: 1px solid var(--line); }
-.smkey i.tick { width: 2px; height: 11px; background: var(--ink-2); border-radius: 0; }
-.smkey i.dia, .smlog i.dia { width: 8px; height: 8px; transform: rotate(45deg); border-radius: 1px; margin: 0 7px 0 3px; }
-.smlog { font-size: 13px; border-top: 1px solid var(--line); padding-top: 8px; }
+.smkey { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px 18px; font: 13px var(--mono); }
+.smkey.small { font-size: 12px; color: var(--sm-muted); gap: 6px 16px; }
+.smkey span { display: inline-flex; align-items: center; gap: 7px; }
+.sw { width: 14px; height: 10px; border-radius: 2px; display: inline-block; flex: none; }
+.sw.sound { background: var(--sm-sound); }
+.sw.quiet { background: var(--sm-quiet); }
+.sw.gate { background: var(--sm-gate); }
+.sw.short { background: var(--sm-amber); }
+.sw.red { background: var(--sm-red); }
+.sw.tick { width: 2px; height: 12px; border-radius: 0; background: var(--sm-muted); }
+.dia { width: 8px; height: 8px; transform: rotate(45deg); border-radius: 1px; display: inline-block; flex: none; }
+.dia.doctor { background: var(--sm-amber); }
+.dia.mic { background: var(--sm-sound); }
+.dia.cmed { background: var(--sm-green); }
+.dia.alert { background: var(--sm-red); }
+.smlog { margin-top: 14px; font-size: 13px; border-top: 1px solid var(--sm-line); padding-top: 10px; }
 .smlog summary { cursor: pointer; font-weight: 600; }
-.smlog ol { list-style: none; margin: 6px 0 0; padding: 0; max-height: 220px; overflow: auto; }
-.smlog li { padding: 3px 6px; border-radius: 4px; cursor: pointer; font-variant-numeric: tabular-nums; }
-.smlog li:hover { background: var(--surface-2); }
-.smlog .smdet { color: var(--muted); }
-.smlog li b { font-family: var(--mono); font-weight: 600; margin-right: 6px; }
+.smlog ol { list-style: none; margin: 8px 0 0; padding: 0; max-height: 210px; overflow: auto; }
+.smlog li { display: grid; grid-template-columns: 46px 14px minmax(0, 1fr); align-items: center;
+  gap: 6px; padding: 4px 6px; border-radius: 4px; cursor: pointer; }
+.smlog li:hover, .smlog li:focus-visible { background: var(--surface-2); outline: none; }
+.smlog li b { font: 600 12.5px var(--mono); font-variant-numeric: tabular-nums; }
+.smlog .what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.smlog .smdet { color: var(--sm-muted); }
+.smnote { color: var(--sm-muted); font-size: 13px; margin: 10px 0 0; }
+/* The Microphone cell: the link on its own line, under the microphone tag. */
+.soundline { display: block; margin-top: 4px; }
 a.soundlink { cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }

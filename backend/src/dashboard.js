@@ -945,16 +945,16 @@ function soundLink(r) {
   const tone = s.worst === "cut" || s.worst === "to_end" ? "bad" : "warn";
   const tip = s.measured ? "Open the sound map: where the sound went"
     : "Estimated from whole silent pieces until the sound map is made. Open it";
-  return ` <a class="tag ${tone} soundlink" role="button" tabindex="0" `
-    + `data-soundmap="${esc(r.session_id)}" title="${esc(tip)}">${esc(s.words)} \u2197</a>`;
+  return `<span class="soundline"><a class="tag ${tone} soundlink" role="button" tabindex="0" `
+    + `data-soundmap="${esc(r.session_id)}" title="${esc(tip)}">${esc(s.words)} \u2197</a></span>`;
 }
 
 const SOUND_NAMES = { sound: "sound", quiet: "quiet room", gate: "drop 1-2 s (normal)",
   short: "short drop 3-9 s", cut: "NO SIGNAL · sound cut", end: "NO SIGNAL · lost to the end",
   start: "no sound yet (start)" };
 const SOUND_KIND = { drop: "gate", short: "short", cut: "cut", to_end: "end", start: "start" };
-const SOUND_EVENT_COLOR = { doctor: "var(--warn)", mic: "var(--info)", cmed: "var(--good)",
-  alert: "var(--bad)" };
+const SOUND_EVENT_KINDS = ["doctor", "mic", "cmed", "alert"];
+const smKind = (k) => (SOUND_EVENT_KINDS.includes(k) ? k : "alert");
 const mmss = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
 
 /* 1 Dec 2026: the map as drawn in the design (a line a second in dBFS, the quiet
@@ -1040,35 +1040,36 @@ function soundMapHtml(m) {
     + `<line x1="${L}" x2="${W - R}" y1="${laneE}" y2="${laneE}" class="smgrid"/>`;
   (m.events || []).forEach((e) => {
     const ex = x(Math.min(n, e.at));
-    g += `<path d="M${ex},${laneE - 6}L${ex + 5},${laneE}L${ex},${laneE + 6}L${ex - 5},${laneE}Z" fill="${SOUND_EVENT_COLOR[e.kind] || "var(--muted)"}"/>`;
+    g += `<path d="M${ex},${laneE - 6}L${ex + 5},${laneE}L${ex},${laneE + 6}L${ex - 5},${laneE}Z" class="smdia ${smKind(e.kind)}"/>`;
   });
   g += `<rect id="smHov" x="0" y="${T}" width="0" height="${laneE + 8 - T}" class="smhov"/>`
-    + `<rect id="smHit" x="${L}" y="${T}" width="${W - L - R}" height="${laneE + 8 - T}" fill="transparent" style="touch-action:none;cursor:crosshair"/>`;
-  const svg = `<div class="smbox"><svg id="smSvg" class="smsvg" viewBox="0 0 ${W} ${H}" role="img" `
-    + `aria-label="Sound level each second, lost parts shaded, pieces and the recorder's log below">${g}</svg>`
-    + `<div id="smTip" class="smtip" hidden></div></div>`;
-  const key = `<div class="smkey"><span><i style="background:var(--info)"></i>level, one point per second</span>`
-    + `<span><i class="q"></i>quiet room, microphone open</span>`
-    + `<span><i style="background:var(--muted)"></i>speakerphone drop, 1-2 s (normal)</span>`
-    + `<span><i style="background:var(--warn)"></i>short drop, 3-9 s</span>`
-    + `<span><i style="background:var(--bad)"></i>no signal, 10 s or more</span>`
-    + `<span><i class="tick"></i>piece starts</span><span><b class="smbad">×</b> piece never arrived</span>`
-    + `<span><i class="dia" style="background:var(--warn)"></i>doctor (Stop, Pause)</span>`
-    + `<span><i class="dia" style="background:var(--info)"></i>microphone</span>`
-    + `<span><i class="dia" style="background:var(--good)"></i>CMED (API 2, API 3)</span>`
-    + `<span><i class="dia" style="background:var(--bad)"></i>recorder alert</span></div>`;
+    + `<rect id="smHit" x="${L}" y="${T}" width="${W - L - R}" height="${laneE + 8 - T}" fill="transparent" class="smhit"/>`;
+  const svg = `<div class="smbox"><div class="smscroll"><svg id="smSvg" class="smsvg" viewBox="0 0 ${W} ${H}" `
+    + `role="img" aria-label="Sound level each second, lost parts shaded, pieces and the recorder's log below">${g}</svg>`
+    + `</div><div id="smTip" class="smtip" hidden></div></div>`;
+  const key = `<div class="smkey"><span><i class="sw sound"></i>level, one point per second</span>`
+    + `<span><i class="sw quiet"></i>quiet room, microphone open</span>`
+    + `<span><i class="sw gate"></i>speakerphone drop, 1-2 s (normal)</span>`
+    + `<span><i class="sw short"></i>short drop, 3-9 s</span>`
+    + `<span><i class="sw red"></i>no signal, 10 s or more</span></div>`
+    + `<div class="smkey small"><span><i class="sw tick"></i>piece starts</span>`
+    + `<span><b class="smbad">\u00d7</b>piece never arrived</span>`
+    + `<span><i class="dia doctor"></i>doctor: Stop, Pause</span>`
+    + `<span><i class="dia mic"></i>microphone</span>`
+    + `<span><i class="dia cmed"></i>CMED: API 2, API 3</span>`
+    + `<span><i class="dia alert"></i>recorder alert</span></div>`;
   const log = (m.events || []).length
-    ? `<details class="smlog" open><summary>Recorder log (${m.events.length})</summary><ol>`
-      + m.events.map((e, i) => `<li data-smat="${e.at}" data-smi="${i}"><b>${mmss(e.at)}</b> `
-        + `<i class="dia" style="background:${SOUND_EVENT_COLOR[e.kind] || "var(--muted)"}"></i>`
-        + `${esc(e.what)}${e.detail ? ` · <span class="smdet">${esc(e.detail)}</span>` : ""}</li>`).join("")
+    ? `<details class="smlog"><summary>Recorder log (${m.events.length})</summary><ol>`
+      + m.events.map((e) => `<li tabindex="0" data-smat="${e.at}" title="${esc(e.what)}${e.detail ? `: ${esc(e.detail)}` : ""}">`
+        + `<b>${mmss(e.at)}</b><i class="dia ${smKind(e.kind)}"></i>`
+        + `<span class="what">${esc(e.what)}${e.detail ? ` <span class="smdet">\u00b7 ${esc(e.detail)}</span>` : ""}</span></li>`).join("")
       + `</ol></details>`
-    : `<p class="hint">The recorder's log arrives with the recording when it closes${m.closed ? "; this one carried none" : ""}.</p>`;
+    : `<p class="smnote">The recorder's log arrives with the recording when it closes${m.closed ? "; this one carried none" : ""}.</p>`;
   const how = m.source === "pieces_rms"
     ? "Estimated from whole pieces: the second-by-second map is made a few minutes after the recording closes. A short cut inside a piece does not show yet."
     : `Measured second by second${m.computed_at ? `, ${when(m.computed_at)}` : ""}.`;
   return strip + svg + key + log
-    + `<p class="hint" style="margin-top:8px">${esc(how)} Drag across the map to read each second. `
+    + `<p class="smnote">${esc(how)} Drag across the map to read each second. `
     + `No signal = the microphone gave zeros (muted, or blocked by Windows); a quiet room never falls that low.</p>`;
 }
 
@@ -1093,12 +1094,14 @@ function wireSoundMap(m) {
     near(t, span).forEach((e) => lines.push(`${mmss(e.at)} ${esc(e.what)}${e.detail ? `: ${esc(e.detail)}` : ""}`));
     tip.innerHTML = lines.join("<br>");
     tip.hidden = false;
-    const box = svg.parentElement.getBoundingClientRect();
+    const box = tip.parentElement.getBoundingClientRect();
     const r = svg.getBoundingClientRect();
-    const left = clientX != null ? clientX - box.left : (x(t) / W) * r.width;
-    const top = clientY != null ? clientY - box.top : r.height * 0.3;
-    tip.style.left = `${Math.max(90, Math.min(box.width - 90, left))}px`;
+    const left = clientX != null ? clientX - box.left : r.left - box.left + (x(t) / W) * r.width;
+    const top = clientY != null ? clientY - box.top : r.height * 0.45;
+    const half = Math.min(170, tip.offsetWidth / 2 + 4);
+    tip.style.left = `${Math.max(half, Math.min(box.width - half, left))}px`;
     tip.style.top = `${top}px`;
+    tip.classList.toggle("below", top < tip.offsetHeight + 16);
   }
   function fromPointer(ev) {
     const r = svg.getBoundingClientRect();
@@ -1111,6 +1114,7 @@ function wireSoundMap(m) {
   document.querySelectorAll("[data-smat]").forEach((li) => {
     const go = () => at(Number(li.dataset.smat));
     li.addEventListener("mouseenter", go);
+    li.addEventListener("focus", go);
     li.addEventListener("click", go);
   });
 }
