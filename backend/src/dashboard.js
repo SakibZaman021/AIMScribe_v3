@@ -1324,8 +1324,10 @@ function recordingsTable(list) {
       : empty("No recordings in this range", "Pick a wider range or another clinic.");
   }
   const showClinic = !$("clinic").value;
+  // 1 Dec 2026: a data collector sees no length (the server sends none).
+  const showLength = !(PORTAL && PORTAL.role === "collector");
   return `<table><thead><tr><th>Date</th>${showClinic ? "<th>Clinic</th>" : ""}<th>PC</th><th>Doctor</th>`
-    + `<th>Patient files and rule</th><th>Visit</th><th class="num">Length</th><th>Microphone</th>`
+    + `<th>Patient files and rule</th><th>Visit</th>${showLength ? `<th class="num">Length</th>` : ""}<th>Microphone</th>`
     + `<th>CMED</th><th>Demographics</th><th>Prescription</th><th>Status</th><th>Doctor's log</th>`
     + `<th>Stored</th><th>Listen · download</th><th>Pieces</th><th>Folder on server</th></tr></thead><tbody>`
     + list.map((r) => {
@@ -1365,7 +1367,7 @@ function recordingsTable(list) {
           + td("Doctor", esc(r.doctor_id))
           + td("Patient", filesText(r), "wrap")
           + td("Visit", r.visit_id ? esc(r.visit_id) : `<span class="hint">–</span>`)
-          + td("Length", `${num(r.minutes || 0)} min` + pauseLine(r), "num")
+          + (showLength ? td("Length", `${num(r.minutes || 0)} min` + pauseLine(r), "num") : "")
           + td("Microphone", micTag(r.microphone) + soundLink(r))
           + td("CMED", confirmTag(r.confirmation))
           + td("Demographics", cmedArrival(r, r.api2_at, "demographics (API 2)"))
@@ -1445,7 +1447,9 @@ function drawStateFilters() {
   };
   const order = ["", "pending", "unconfirmed", "confirmed", "quarantined", "stopped_early",
                  "on_jabra", "not_jabra", "no_sound", "sound_cut", "unarchived", "uncopied", "refused",
-                 "expired", "legacy"];
+                 "expired", "legacy"]
+    // 1 Dec 2026: the sound map is not a data collector's.
+    .filter((s) => !(s === "sound_cut" && PORTAL && PORTAL.role === "collector"));
   $("stateFilters").innerHTML = order.map((s) => {
     const n = counts[s];
     if (["refused", "expired", "legacy"].includes(s) && !n && STATE !== s) return "";
