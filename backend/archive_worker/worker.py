@@ -77,6 +77,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import archive
 import cloudcopy
 import serve
+import sound_measure
 from archive import ArchiveError
 from cloudcopy import CopyError
 
@@ -130,6 +131,11 @@ class Settings:
         # 053: seal the analysis pipeline's results into the copies (off by default).
         self.pipeline = os.getenv("AIMS_PIPELINE", "off").strip().lower() in (
             "1", "on", "true", "yes")
+        # 1 Dec 2026: the sound map - a level a second for every closed
+        # recording (sound_measure.py). On unless AIMS_SOUNDMAP=off.
+        self.soundmap = os.getenv("AIMS_SOUNDMAP", "on").strip().lower() not in (
+            "0", "off", "false", "no")
+        self.soundmap_batch = int(os.getenv("AIMS_SOUNDMAP_BATCH", "10"))
 
     def problems(self) -> List[str]:
         issues = []
@@ -185,6 +191,9 @@ class ArchiveWorker:
         self._pressure_warned = False
         self.released_on_pressure = 0
         self.decrypt = None
+        self.mapped = 0
+        # Recordings whose map failed, and when to try again (no hot loop).
+        self._map_retry: Dict[str, float] = {}
 
     # ---- lifecycle ----
 
@@ -264,7 +273,7 @@ class ArchiveWorker:
         self.maybe_release()
         sessions = self.fetch_pending()
         if not sessions:
-            return self.recut_pass() + self.copy_pass()
+            return self.recut_pass() + self.copy_pass() + self.soundmap_pass()
 
         logger.info("%s session(s) pending", len(sessions))
         processed = 0
@@ -287,7 +296,80 @@ class ArchiveWorker:
 
         # Recuts and the cloud copy run after the archiving, on what is already
         # on disk.
-        return processed + self.recut_pass() + self.copy_pass()
+        return processed + self.recut_pass() + self.copy_pass() + self.soundmap_pass()
+
+    # ---- the sound map (1 Dec 2026) ----
+
+    def soundmap_pass(self) -> int:
+        """
+        A level a second for each closed recording that has none yet: from its
+        archive file when it is on this disk, else from its pieces in the
+        bucket. Only the track (one byte a second) is posted; no audio leaves.
+        Never allowed to stop the archiving: every failure is logged and the
+        recording is tried again an hour later.
+        """
+        if not self.settings.soundmap:
+            return 0
+        try:
+            pending = self.session.get(
+                f"{self.settings.backend_url}/api/v2/archive/soundmap/pending",
+                params={"limit": self.settings.soundmap_batch},
+                timeout=self.settings.request_timeout, verify=self.settings.verify_tls)
+            if pending.status_code == 404:        # a server without the sound map
+                return 0
+            pending.raise_for_status()
+            sessions = pending.json().get("sessions", [])
+        except Exception as exc:
+            logger.warning("Sound map: could not ask for recordings: %s", exc)
+            return 0
+        done = 0
+        now = time.time()
+        for session in sessions:
+            if not self.running:
+                break
+            sid = session.get("session_id")
+            if not sid or self._map_retry.get(sid, 0) > now:
+                continue
+            try:
+                body = self.map_one(session)
+                response = self.session.post(
+                    f"{self.settings.backend_url}/api/v2/archive/soundmap", json=body,
+                    timeout=self.settings.request_timeout, verify=self.settings.verify_tls)
+                response.raise_for_status()
+                self.mapped += 1
+                done += 1
+            except Exception as exc:
+                self._map_retry[sid] = now + 3600
+                logger.warning("Sound map of %s not made: %s", sid, exc)
+        if len(self._map_retry) > 5000:
+            self._map_retry = {k: v for k, v in self._map_retry.items() if v > now}
+        return done
+
+    def map_one(self, session: Dict[str, Any]) -> Dict[str, Any]:
+        """The track of one recording, as the body to post."""
+        import base64
+        sid = session["session_id"]
+        relpath = session.get("archive_relpath")
+        if relpath and int(session.get("parts_count") or 1) <= 1:
+            try:
+                audio = self._inside(relpath)
+                if audio.is_file():
+                    track = sound_measure.track_of([audio])
+                    return {"session_id": sid, "source": "archive",
+                            "track_b64": base64.b64encode(track).decode("ascii")}
+            except (ArchiveError, OSError, ValueError) as exc:
+                logger.info("Sound map of %s: archive file not usable (%s); "
+                            "trying the pieces", sid, exc)
+        segments = session.get("segments") or []
+        if not segments or any(not s.get("download_url") for s in segments):
+            return {"session_id": sid, "source": "pieces", "track_b64": None,
+                    "unavailable": "the pieces are no longer in the bucket and the "
+                                   "archive file is not on this disk"}
+        with tempfile.TemporaryDirectory(prefix=f"aims_map_{sid}_") as scratch:
+            paths = self.download_segments(segments, Path(scratch))
+            track = sound_measure.track_of(paths)
+        return {"session_id": sid, "source": "pieces",
+                "track_b64": base64.b64encode(track).decode("ascii")}
 
     def erase_pass(self) -> int:
         """

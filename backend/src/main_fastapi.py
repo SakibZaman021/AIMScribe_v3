@@ -320,6 +320,11 @@ app.include_router(pipeline.router)
 # collectors of the hospitals they look after (team.py).
 import team  # noqa: E402
 app.include_router(team.router)
+# The sound map (1 Dec 2026): where a recording lost its sound, second by
+# second - measured by the archive worker, shown on the dashboard (057).
+import sound_map  # noqa: E402
+app.include_router(sound_map.worker_router)
+app.include_router(sound_map.view_router)
 
 
 # ============================================================================

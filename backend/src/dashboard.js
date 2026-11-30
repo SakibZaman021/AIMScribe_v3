@@ -244,6 +244,7 @@ const STATE_LABELS = {
   on_jabra: "On the Jabra",
   not_jabra: "Not on the Jabra",
   no_sound: "No sound",
+  sound_cut: "Sound cut",
   refused: "Refused",
   expired: "Expired",
   legacy: "Legacy",
@@ -935,6 +936,120 @@ function recordUrl(r) {
 }
 
 /* 036: which microphone a recording used - the Jabra, the PC's own, or both. */
+/* 1 Dec 2026: the sound map. A recording that lost its sound after it had
+   begun gets one link in its Microphone cell; the map opens in a pop-up.
+   Nothing is added to a row that kept its sound. */
+function soundLink(r) {
+  const s = r.sound;
+  if (!s) return "";
+  const tone = s.worst === "cut" || s.worst === "to_end" ? "bad" : "warn";
+  const tip = s.measured ? "Open the sound map: where the sound went"
+    : "Estimated from whole silent pieces until the sound map is made. Open it";
+  return ` <a class="tag ${tone} soundlink" role="button" tabindex="0" `
+    + `data-soundmap="${esc(r.session_id)}" title="${esc(tip)}">${esc(s.words)} \u2197</a>`;
+}
+
+const SOUND_WORDS = { drop: "1-2 s drop", short: "short drop", cut: "sound cut",
+                      to_end: "lost to the end", start: "no sound yet" };
+const mmss = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
+
+function soundMapHtml(m) {
+  const lv = m.levels || [];
+  const n = lv.length;
+  const s = m.summary || {};
+  if (!n) return empty("No audio to map", m.unavailable || "The recording has no readable audio.");
+  const W = 880, H = 150, top = 6, base = 128, floor = -80;
+  const px = (sec) => (sec / n) * W;
+  const y = (db) => base - ((Math.max(floor, Math.min(0, db)) - floor) / -floor) * (base - top);
+  // The level: one column per pixel at most (the loudest second in it).
+  const cols = Math.min(W, n), per = n / cols;
+  let bars = "";
+  for (let c = 0; c < cols; c++) {
+    let best = null;
+    const from = Math.floor(c * per), to = Math.max(from + 1, Math.floor((c + 1) * per));
+    for (let i = from; i < Math.min(n, to); i++) {
+      if (lv[i] != null && (best == null || lv[i] > best)) best = lv[i];
+    }
+    if (best != null) {
+      const yy = y(best);
+      bars += `<rect class="lvl" x="${(c * W / cols).toFixed(1)}" y="${yy.toFixed(1)}" `
+        + `width="${Math.max(1, W / cols).toFixed(1)}" height="${(base - yy).toFixed(1)}"/>`;
+    }
+  }
+  // The no-signal runs, coloured by kind; the silence before the sound began too.
+  const runs = (s.runs || []).slice();
+  let lead = 0;
+  while (lead < n && lv[lead] == null) lead++;
+  if (lead > 0 && lead < n) runs.unshift({ start: 0, seconds: lead, kind: "start" });
+  const marks = runs.map((r) => `<rect class="nosig ${esc(r.kind)}" x="${px(r.start).toFixed(1)}" `
+    + `y="${top}" width="${Math.max(2, px(r.seconds)).toFixed(1)}" height="${base - top}">`
+    + `<title>${mmss(r.start)} to ${mmss(r.start + r.seconds)}: ${esc(SOUND_WORDS[r.kind] || r.kind)}`
+    + ` (${r.seconds} s)</title></rect>`).join("");
+  const pauses = (m.pauses || []).map((p) => `<line class="pause" x1="${px(p.audio_seconds).toFixed(1)}" `
+    + `x2="${px(p.audio_seconds).toFixed(1)}" y1="${top}" y2="${base}"><title>Paused by the doctor`
+    + `${p.minutes != null ? ` for ${p.minutes} min` : ""} (nothing recorded then)</title></line>`).join("");
+  const step = [30, 60, 120, 300, 600, 900, 1800].find((t) => n / t <= 10) || 3600;
+  let ticks = "";
+  for (let t = 0; t <= n; t += step) {
+    ticks += `<text class="axis" x="${Math.min(W - 28, px(t)).toFixed(1)}" y="${base + 16}">${mmss(t)}</text>`;
+  }
+  const svg = `<svg class="soundsvg" viewBox="0 0 ${W} ${H}" role="img" `
+    + `aria-label="Sound level each second; coloured bands where there was no signal">`
+    + `<line class="base" x1="0" x2="${W}" y1="${base}" y2="${base}"/>${bars}${marks}${pauses}${ticks}</svg>`;
+  const lost = s.lost_seconds || 0;
+  const tone = s.worst === "cut" || s.worst === "to_end" || s.worst === "no_sound" ? "bad"
+    : s.worst === "short" ? "warn" : "good";
+  const chips = [tag(tone, m.words), tag(lost ? tone : "good", `${mmss(lost)} lost`,
+                     "No-signal runs of 3 s or more after the sound began")];
+  if (s.cuts) chips.push(tag("bad", `${s.cuts} cut${s.cuts > 1 ? "s" : ""} of 10 s or more`));
+  if (s.to_end_seconds) chips.push(tag("bad", `never came back: last ${mmss(s.to_end_seconds)}`));
+  if (s.short_drops) chips.push(tag("warn", `${s.short_drops} short drop${s.short_drops > 1 ? "s" : ""} (3-9 s)`));
+  if (s.drops) chips.push(tag("", `${s.drops} drop${s.drops > 1 ? "s" : ""} of 1-2 s (normal)`));
+  const list = runs.filter((r) => r.kind !== "drop").map((r) => `<li><b>${mmss(r.start)} to `
+    + `${mmss(r.start + r.seconds)}</b> \u00b7 ${mmss(r.seconds)} \u00b7 ${esc(SOUND_WORDS[r.kind] || r.kind)}</li>`).join("");
+  const how = m.source === "pieces_rms"
+    ? "Estimated from whole pieces: the second-by-second map is made a few minutes after the recording closes. A short cut inside a piece does not show yet."
+    : `Measured second by second${m.computed_at ? `, ${when(m.computed_at)}` : ""}.`;
+  return `<div class="soundsum">${chips.join("")}</div>${svg}`
+    + `<div class="soundkey"><span><i style="background:var(--accent);opacity:.55"></i>sound level</span>`
+    + `<span><i style="background:var(--bad)"></i>no signal, 10 s or more</span>`
+    + `<span><i style="background:var(--warn)"></i>3-9 s</span>`
+    + `<span><i style="background:var(--muted);opacity:.45"></i>1-2 s (normal)</span>`
+    + `<span><i style="background:var(--info)"></i>doctor paused</span></div>`
+    + (list ? `<ul class="soundlist">${list}</ul>` : "")
+    + `<p class="hint" style="margin-top:10px">${esc(how)} No signal = the microphone gave zeros `
+    + `(muted, or blocked by Windows); a quiet room never looks like this.</p>`;
+}
+
+async function openSoundMap(id) {
+  const dlg = $("soundDialog");
+  $("soundWhere").textContent = "";
+  $("soundBody").innerHTML = `<p class="hint">Loading the sound map\u2026</p>`;
+  if (!dlg.open) {
+    if (typeof dlg.showModal === "function") dlg.showModal(); else dlg.setAttribute("open", "");
+  }
+  try {
+    const m = await api(`/recordings/${encodeURIComponent(id)}/sound-map`);
+    $("soundWhere").textContent = [m.hospital_id, m.pc, m.doctor_id,
+      m.patient_id ? `patient ${m.patient_id}` : "", when(m.opened_at)].filter(Boolean).join(" \u00b7 ");
+    $("soundBody").innerHTML = soundMapHtml(m);
+  } catch (e) {
+    $("soundBody").innerHTML = empty("Could not open the sound map", e.message || String(e));
+  }
+}
+document.addEventListener("click", (e) => {
+  const a = e.target.closest && e.target.closest("[data-soundmap]");
+  if (a) { e.preventDefault(); openSoundMap(a.dataset.soundmap); }
+});
+document.addEventListener("keydown", (e) => {
+  const a = e.target.closest && e.target.closest("[data-soundmap]");
+  if (a && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openSoundMap(a.dataset.soundmap); }
+});
+$("soundClose").addEventListener("click", () => {
+  const d = $("soundDialog");
+  if (d.close) d.close(); else d.removeAttribute("open");
+});
+
 function micTag(m) {
   if (!m || m.kind === "unknown") return `<span class="hint">not reported</span>`;
   const names = (m.names || []).join(", ");
@@ -1031,7 +1146,7 @@ function recordingsTable(list) {
           + td("Patient", filesText(r), "wrap")
           + td("Visit", r.visit_id ? esc(r.visit_id) : `<span class="hint">–</span>`)
           + td("Length", `${num(r.minutes || 0)} min` + pauseLine(r), "num")
-          + td("Microphone", micTag(r.microphone))
+          + td("Microphone", micTag(r.microphone) + soundLink(r))
           + td("CMED", confirmTag(r.confirmation))
           + td("Demographics", cmedArrival(r, r.api2_at, "demographics (API 2)"))
           + td("Prescription", cmedArrival(r, r.api3_at, "prescription (API 3)"))
@@ -1109,7 +1224,7 @@ function drawStateFilters() {
     refused: c.refused, expired: c.expired, legacy: c.legacy,
   };
   const order = ["", "pending", "unconfirmed", "confirmed", "quarantined", "stopped_early",
-                 "on_jabra", "not_jabra", "no_sound", "unarchived", "uncopied", "refused",
+                 "on_jabra", "not_jabra", "no_sound", "sound_cut", "unarchived", "uncopied", "refused",
                  "expired", "legacy"];
   $("stateFilters").innerHTML = order.map((s) => {
     const n = counts[s];

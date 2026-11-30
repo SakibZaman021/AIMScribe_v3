@@ -641,3 +641,23 @@ label.search input { min-width: 18rem; }
 .teamtiles .tile { min-height: 84px; padding: 10px 12px; box-shadow: none; }
 .teamtiles .t-value { font-size: 24px; margin-top: 2px; }
 .teamtiles .t-label { color: var(--ink); }
+
+/* 1 Dec 2026: the sound map pop-up (dashboard.js soundMap). */
+.sounddlg { width: min(920px, calc(100vw - 32px)); }
+.sounddlg-in { padding: 18px 20px 20px; }
+.sounddlg-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.sounddlg-head h2 { margin: 0; font-size: 17px; }
+.soundsum { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 10px; }
+.soundsvg { width: 100%; height: auto; display: block; }
+.soundsvg .lvl { fill: var(--accent); opacity: .55; }
+.soundsvg .nosig.drop { fill: var(--muted); opacity: .45; }
+.soundsvg .nosig.short { fill: var(--warn); }
+.soundsvg .nosig.cut, .soundsvg .nosig.to_end, .soundsvg .nosig.start { fill: var(--bad); }
+.soundsvg .pause { stroke: var(--info); stroke-width: 2; stroke-dasharray: 3 3; }
+.soundsvg .axis { fill: var(--muted); font-size: 11px; }
+.soundsvg .base { stroke: var(--line); }
+.soundkey { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+.soundkey i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+.soundlist { margin: 12px 0 0; padding: 0; list-style: none; font-size: 13px; }
+.soundlist li { padding: 4px 0; border-top: 1px solid var(--line); }
+a.soundlink { cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
