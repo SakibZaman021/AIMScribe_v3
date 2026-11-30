@@ -400,6 +400,11 @@ def timeline(pieces: List[Dict[str, Any]],
                            q["start"] + (t - q["_from"]).total_seconds())
         return total if any(not q.get("missing") and q["_to"] for q in out) else None
 
+    # When the audio began and ended on the clock: a log entry outside them
+    # happened before or after the recording, not at its first or last second.
+    held = [q for q in out if not q.get("missing") and q["_from"] and q["_to"]]
+    audio_at.began = min((q["_from"] for q in held), default=None)
+    audio_at.ended = max((q["_to"] for q in held), default=None)
     return out, audio_at
 
 
@@ -475,6 +480,11 @@ async def _log(conn, s: Dict[str, Any], audio_at) -> Tuple[List[Dict[str, Any]],
                 if at is not None:
                     events.append({"at": round(at, 1), "what": words, "kind": "cmed",
                                    "detail": "", "clock": times[name]})
+    began, ended = getattr(audio_at, "began", None), getattr(audio_at, "ended", None)
+    for e in events:
+        t = _moment(e.get("clock")) if e["kind"] != "doctor" else None
+        e["phase"] = ("before" if t and began and t < began - timedelta(seconds=1) else
+                      "after" if t and ended and t > ended + timedelta(seconds=1) else "during")
     events.sort(key=lambda e: e["at"])
     return events, pauses
 

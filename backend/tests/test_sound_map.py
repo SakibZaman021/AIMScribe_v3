@@ -138,6 +138,34 @@ def test_the_timeline_places_pieces_gaps_and_clock_times_on_the_audio():
     assert audio_at(t0 + timedelta(seconds=215)) == 75
     assert audio_at(t0 + timedelta(hours=1)) == 90                     # after the end
     assert audio_at("not a time") is None
+    # When the audio began and ended: a log entry outside is "before" / "after".
+    assert audio_at.began == t0 and audio_at.ended == t0 + timedelta(seconds=230)
+
+
+@pytest.mark.asyncio
+async def test_log_entries_before_and_after_the_audio_are_not_put_at_its_ends():
+    t0 = datetime(2026, 12, 1, 4, 0, tzinfo=timezone.utc)
+    pieces = [{"seq_no": 1, "duration_seconds": 60, "rms_mean": 300.0,
+               "captured_start_at": t0, "captured_end_at": t0 + timedelta(seconds=60)}]
+    _, audio_at = sound_map.timeline(pieces)
+
+    class NoRows:
+        async def fetch(self, *a, **k):
+            return []
+
+    def at(sec):
+        return (t0 + timedelta(seconds=sec)).isoformat()
+
+    manifest = {"events": [
+        {"event": "microphone", "detail": "Jabra", "at": at(-20)},
+        {"event": "microphone_switch", "detail": "now Intel", "at": at(30)},
+        {"event": "doctor_mark", "detail": "Patient left", "at": at(-99), "audio_seconds": 12},
+        {"event": "session_unconfirmed", "detail": "", "at": at(300)}]}
+    events, _ = await sound_map._log(NoRows(), {"session_id": "S", "manifest": manifest,
+                                                "cmed_code": None}, audio_at)
+    assert [(e["what"], e["phase"]) for e in events] == [
+        ("microphone", "before"), ("Stop pressed", "during"),
+        ("microphone switch", "during"), ("not confirmed", "after")]
 
 
 # ============================================================ the measurement

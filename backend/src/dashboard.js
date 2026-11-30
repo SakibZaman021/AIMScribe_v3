@@ -951,16 +951,18 @@ function soundLink(r) {
 
 const SOUND_NAMES = { sound: "sound", quiet: "quiet room", gate: "drop 1-2 s (normal)",
   short: "short drop 3-9 s", cut: "NO SIGNAL · sound cut", end: "NO SIGNAL · lost to the end",
-  start: "no sound yet (start)" };
+  start: "silent at the start (not counted)" };
 const SOUND_KIND = { drop: "gate", short: "short", cut: "cut", to_end: "end", start: "start" };
 const SOUND_EVENT_KINDS = ["doctor", "mic", "cmed", "alert"];
+const SOUND_EVENT_WORDS = { doctor: "doctor", mic: "microphone", cmed: "CMED", alert: "recorder alert" };
 const smKind = (k) => (SOUND_EVENT_KINDS.includes(k) ? k : "alert");
 const mmss = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
+const SOUND_SHORT = 30;          // under this many seconds a recording is too short to judge
 
-/* 1 Dec 2026: the map as drawn in the design (a line a second in dBFS, the quiet
-   room band, the lost runs shaded, each cut labelled), plus each piece's start,
-   any piece that never arrived and the recorder's log. Drag across it to read
-   a second and what was logged there. */
+/* 1 Dec 2026: one way to read every sound map, top to bottom - a verdict in one
+   sentence, legend chips that exist only for what this recording has (hover to
+   light them up, click to keep them lit), the chart, "What happened" with the
+   likely cause from the recorder's log, then the log itself, folded. */
 function soundMapModel(m) {
   const lv = m.levels || [];
   const n = lv.length;
@@ -974,24 +976,130 @@ function soundMapModel(m) {
   while (lead < n && dead[lead]) lead++;
   if (lead > 0 && lead < n) runs.unshift({ a: 0, L: lead, k: "start" });
   runs.forEach((r) => { for (let i = r.a; i < Math.min(n, r.a + r.L); i++) cls[i] = r.k; });
-  return { lv, n, dead, floor, cls, runs };
+  const sum = (ks) => runs.filter((r) => ks.includes(r.k)).reduce((t, r) => t + r.L, 0);
+  const count = (k) => cls.filter((c) => c === k).length;
+  return { lv, n, dead, floor, cls, runs, sum, count };
+}
+
+/* The recorder's alert codes, said plainly. */
+const SOUND_ALERT_WORDS = {
+  silent_session: "the recorder saw zeros: microphone muted, or not working",
+  capture_failed: "the microphone stopped and no other one was available",
+  microphone_switched: "the microphone stopped; the recorder switched to another one",
+  microphone_unavailable: "the microphone could not be opened",
+  capture_read_errors: "the recorder could not read the microphone",
+};
+
+/* The likeliest cause of one lost stretch: what the recorder logged around it. */
+function soundCause(m, r) {
+  if (r.k === "start") return "the microphone opening";
+  // Only what can take the sound away counts as a cause - not CMED's messages, not
+  // "not confirmed". The recorder tells "no sound" after two silent pieces, so up
+  // to 30 s after a stretch still belongs to it.
+  const CAUSES = { "recorder alert": 0, "microphone switch": 1, "Pause": 2, "doctor paused": 2,
+                   "recording paused": 2, "Stop pressed": 3 };
+  const pick = (m.events || []).filter((e) => e.phase !== "before" && e.what in CAUSES
+      && e.at >= r.a - 10 && e.at <= r.a + r.L + 30)
+    .sort((x, y) => (CAUSES[x.what] - CAUSES[y.what]) || (Math.abs(x.at - r.a) - Math.abs(y.at - r.a)))[0];
+  if (pick) {
+    const code = (pick.detail || "").split(":")[0].trim();
+    if (SOUND_ALERT_WORDS[code]) return SOUND_ALERT_WORDS[code];
+    return `${pick.what}${pick.detail ? `: ${pick.detail}` : ""}`;
+  }
+  return "nothing logged: muted by hand (the Jabra key) or blocked by Windows";
+}
+
+function soundVerdict(m, md) {
+  const { n, runs, sum } = md;
+  const s = m.summary || {};
+  const lost = sum(["cut", "end"]);
+  const cuts = runs.filter((r) => r.k === "cut" || r.k === "end");
+  const start = runs.find((r) => r.k === "start");
+  let icon, tone, line;
+  if (s.worst === "no_sound") {
+    icon = "🔴"; tone = "bad"; line = "No sound at all: the microphone gave zeros for the whole recording.";
+  } else if (n < SOUND_SHORT) {
+    icon = "⚪"; tone = "quiet"; line = `Too short to judge (${n} s).`;
+  } else if (lost) {
+    const longest = cuts.slice().sort((a, b) => b.L - a.L)[0];
+    icon = "🔴"; tone = "bad";
+    line = `Sound lost ${mmss(lost)} in ${cuts.length} cut${cuts.length > 1 ? "s" : ""}. Longest: `
+      + `${mmss(longest.a)}–${mmss(longest.a + longest.L)}${longest.k === "end" ? ", it never came back" : ""}.`;
+  } else if (runs.some((r) => r.k === "short")) {
+    icon = "🟠"; tone = "warn"; line = `Short drops only: ${mmss(sum(["short"]))} in total.`;
+  } else {
+    icon = "🟢"; tone = "good"; line = "Sound throughout.";
+  }
+  const notes = [];
+  if (start) notes.push(`Silent for the first ${mmss(start.L)} while the microphone opened: not counted.`);
+  if (!m.closed) notes.push("● Live: updates every 15 s from the pieces as they arrive (30-90 s behind). The second-by-second map follows a few minutes after the recording closes.");
+  else if (m.source === "pieces_rms") notes.push("Estimated from whole pieces; the second-by-second map is made a few minutes after the recording closes.");
+  return `<div class="smverdict ${tone}"><span class="smicon">${icon}</span><span>${esc(line)}</span></div>`
+    + notes.map((x) => `<div class="smverdict-note${x.startsWith("●") ? " live" : ""}">${esc(x)}</div>`).join("");
+}
+
+function soundChips(md) {
+  const { runs, sum, count } = md;
+  const chips = [
+    ["red", "No signal 10 s+", runs.filter((r) => r.k === "cut" || r.k === "end").length, sum(["cut", "end"])],
+    ["short", "Short drop 3-9 s", runs.filter((r) => r.k === "short").length, sum(["short"])],
+    ["gate", "Drop 1-2 s (normal)", runs.filter((r) => r.k === "gate").length, sum(["gate"])],
+    ["start", "Silent at start", runs.filter((r) => r.k === "start").length, sum(["start"])],
+    ["quiet", "Quiet room", null, count("quiet")],
+    ["sound", "Sound", null, count("sound")],
+  ].filter(([, , c, t]) => (c == null ? t > 0 : c > 0));
+  return `<div class="smchips" role="group" aria-label="What this recording has: hover or tap to show it on the map">`
+    + chips.map(([k, label, c, t]) => `<button type="button" class="smchip ${k}" data-smk="${k}" aria-pressed="false">`
+      + `<i class="sw ${k}"></i>${esc(label)}${c != null ? ` <b>×${c}</b>` : ""} <span>${mmss(t)}</span></button>`).join("")
+    + `</div>`;
+}
+
+function soundHappened(m, md) {
+  const rows = md.runs.filter((r) => r.k !== "gate");
+  if (!rows.length) return "";
+  const what = { cut: "no signal", end: "no signal to the end", short: "short drop", start: "silent at start" };
+  return `<table class="smwhat"><thead><tr><th>When</th><th>Length</th><th>What</th><th>Likely cause (from the recorder's log)</th></tr></thead><tbody>`
+    + rows.map((r) => `<tr tabindex="0" data-smat="${r.a + Math.floor(r.L / 2)}" data-smk="${r.k === "end" || r.k === "cut" ? "red" : r.k}">`
+      + `<td><b>${mmss(r.a)}–${mmss(r.a + r.L)}</b></td><td>${mmss(r.L)}</td>`
+      + `<td><i class="sw ${r.k === "end" || r.k === "cut" ? "red" : r.k}"></i>${what[r.k]}</td>`
+      + `<td class="cause">${esc(soundCause(m, r))}</td></tr>`).join("")
+    + `</tbody></table>`;
+}
+
+function soundLog(m) {
+  const list = m.events || [];
+  if (!list.length) {
+    return `<p class="smnote">The recorder's log arrives with the recording when it closes${m.closed ? "; this one carried none" : ""}.</p>`;
+  }
+  // Repeats fold into one line: the same entry, one after another.
+  const folded = [];
+  list.forEach((e) => {
+    const last = folded[folded.length - 1];
+    if (last && last.phase === e.phase && last.what === e.what && last.detail === e.detail) last.times += 1;
+    else folded.push({ ...e, times: 1 });
+  });
+  const group = (phase, title) => {
+    const items = folded.filter((e) => (e.phase || "during") === phase);
+    if (!items.length) return "";
+    return `<li class="smgroup">${title}</li>` + items.map((e) => `<li tabindex="0" data-smat="${e.at}" `
+      + `title="${esc(e.what)}${e.detail ? `: ${esc(e.detail)}` : ""}"><b>${phase === "during" ? mmss(e.at) : ""}</b>`
+      + `<i class="dia ${smKind(e.kind)}"></i><span class="what">${esc(e.what)}${e.times > 1 ? ` <b class="times">×${e.times}</b>` : ""}`
+      + `${e.detail ? ` <span class="smdet">· ${esc(e.detail)}</span>` : ""}</span></li>`).join("");
+  };
+  const kinds = SOUND_EVENT_KINDS.filter((k) => list.some((e) => smKind(e.kind) === k));
+  return `<details class="smlog"><summary>Recorder log · ${list.length} entr${list.length > 1 ? "ies" : "y"}`
+    + `<span class="smlogkey">${kinds.map((k) => `<i class="dia ${k}"></i>${SOUND_EVENT_WORDS[k]}`).join("")}</span></summary><ol>`
+    + group("before", "Before the recording") + group("during", "During the recording") + group("after", "After the recording")
+    + `</ol></details>`;
 }
 
 function soundMapHtml(m) {
-  const { lv, n, floor, cls, runs } = soundMapModel(m);
-  if (!n) return empty("No audio to map", m.unavailable || "The recording has no readable audio.");
-  const count = (k) => cls.filter((c) => c === k).length;
-  const lost = count("cut") + count("end");
-  const cuts = runs.filter((r) => r.k === "cut" || r.k === "end").length;
-  const strip = `<div class="smstrip"><span>length <b>${mmss(n)}</b></span>`
-    + `<span>sound <b>${mmss(count("sound"))}</b></span><span>quiet room <b>${mmss(count("quiet"))}</b></span>`
-    + `<span>drops 1-2 s <b>${runs.filter((r) => r.k === "gate").length}</b></span>`
-    + `<span>short drops <b>${runs.filter((r) => r.k === "short").length}</b></span>`
-    + `<span>pieces <b>${(m.pieces || []).filter((p) => !p.missing).length}</b>`
-    + `${(m.pieces || []).some((p) => p.missing) ? ` <i class="smbad">(${(m.pieces || []).filter((p) => p.missing).length} never arrived)</i>` : ""}</span></div>`
-    + (lost ? `<div class="smlost">lost <b>${mmss(lost)}</b> in ${cuts} cut${cuts > 1 ? "s" : ""}</div>`
-      : `<div class="smok">no sound lost after the talk began</div>`);
-
+  const md = soundMapModel(m);
+  const { lv, n, floor, runs } = md;
+  if (!n) {
+    return `<div class="smverdict quiet"><span class="smicon">⚪</span><span>No audio to map.</span></div>`
+      + `<p class="smnote">${esc(m.unavailable || "The recording has no readable audio.")}</p>`;
+  }
   const W = 900, H = 330, L = 52, R = 14, T = 40, B = 74;
   const bottom = H - B;
   const x = (t) => L + (t / n) * (W - L - R);
@@ -1002,7 +1110,7 @@ function soundMapHtml(m) {
       + `<text x="${L - 8}" y="${y(v) + 4}" text-anchor="end" class="smaxis">${v}</text>`;
   }
   g += `<text x="12" y="${T - 22}" class="smaxis">dBFS</text>`;
-  const step = [30, 60, 120, 300, 600, 900, 1800, 3600].find((s) => n / s <= 10) || 7200;
+  const step = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600].find((s) => n / s <= 10) || 7200;
   for (let t = 0; t <= n; t += step) {
     g += `<line x1="${x(t)}" x2="${x(t)}" y1="${T}" y2="${bottom}" class="smgrid" stroke-dasharray="2 3"/>`
       + `<text x="${x(t)}" y="${bottom + 16}" text-anchor="middle" class="smaxis">${mmss(t)}</text>`;
@@ -1025,7 +1133,6 @@ function soundMapHtml(m) {
     g += `<text x="${cx}" y="${T - 8 - row * 13}" text-anchor="middle" class="smcut">${mmss(r.a)}-${mmss(r.a + r.L)} · ${r.L} s</text>`;
     if (!row) lastEnd = cx;
   });
-  // Lane 1: the pieces (a tick where each starts; a red cross where one never arrived).
   const laneP = bottom + 30, laneE = bottom + 52;
   g += `<text x="${L - 8}" y="${laneP + 4}" text-anchor="end" class="smaxis">pieces</text>`
     + `<line x1="${L}" x2="${W - R}" y1="${laneP}" y2="${laneP}" class="smgrid"/>`;
@@ -1035,10 +1142,9 @@ function soundMapHtml(m) {
       ? `<path d="M${px - 4},${laneP - 4}L${px + 4},${laneP + 4}M${px + 4},${laneP - 4}L${px - 4},${laneP + 4}" class="smmiss"/>`
       : `<line x1="${px}" x2="${px}" y1="${laneP - 5}" y2="${laneP + 5}" class="smpiece${p.silent ? " silent" : ""}"/>`;
   });
-  // Lane 2: the recorder's log.
   g += `<text x="${L - 8}" y="${laneE + 4}" text-anchor="end" class="smaxis">log</text>`
     + `<line x1="${L}" x2="${W - R}" y1="${laneE}" y2="${laneE}" class="smgrid"/>`;
-  (m.events || []).forEach((e) => {
+  (m.events || []).filter((e) => (e.phase || "during") === "during").forEach((e) => {
     const ex = x(Math.min(n, e.at));
     g += `<path d="M${ex},${laneE - 6}L${ex + 5},${laneE}L${ex},${laneE + 6}L${ex - 5},${laneE}Z" class="smdia ${smKind(e.kind)}"/>`;
   });
@@ -1047,30 +1153,14 @@ function soundMapHtml(m) {
   const svg = `<div class="smbox"><div class="smscroll"><svg id="smSvg" class="smsvg" viewBox="0 0 ${W} ${H}" `
     + `role="img" aria-label="Sound level each second, lost parts shaded, pieces and the recorder's log below">${g}</svg>`
     + `</div><div id="smTip" class="smtip" hidden></div></div>`;
-  const key = `<div class="smkey"><span><i class="sw sound"></i>level, one point per second</span>`
-    + `<span><i class="sw quiet"></i>quiet room, microphone open</span>`
-    + `<span><i class="sw gate"></i>speakerphone drop, 1-2 s (normal)</span>`
-    + `<span><i class="sw short"></i>short drop, 3-9 s</span>`
-    + `<span><i class="sw red"></i>no signal, 10 s or more</span></div>`
-    + `<div class="smkey small"><span><i class="sw tick"></i>piece starts</span>`
-    + `<span><b class="smbad">\u00d7</b>piece never arrived</span>`
-    + `<span><i class="dia doctor"></i>doctor: Stop, Pause</span>`
-    + `<span><i class="dia mic"></i>microphone</span>`
-    + `<span><i class="dia cmed"></i>CMED: API 2, API 3</span>`
-    + `<span><i class="dia alert"></i>recorder alert</span></div>`;
-  const log = (m.events || []).length
-    ? `<details class="smlog"><summary>Recorder log (${m.events.length})</summary><ol>`
-      + m.events.map((e) => `<li tabindex="0" data-smat="${e.at}" title="${esc(e.what)}${e.detail ? `: ${esc(e.detail)}` : ""}">`
-        + `<b>${mmss(e.at)}</b><i class="dia ${smKind(e.kind)}"></i>`
-        + `<span class="what">${esc(e.what)}${e.detail ? ` <span class="smdet">\u00b7 ${esc(e.detail)}</span>` : ""}</span></li>`).join("")
-      + `</ol></details>`
-    : `<p class="smnote">The recorder's log arrives with the recording when it closes${m.closed ? "; this one carried none" : ""}.</p>`;
-  const how = m.source === "pieces_rms"
-    ? "Estimated from whole pieces: the second-by-second map is made a few minutes after the recording closes. A short cut inside a piece does not show yet."
-    : `Measured second by second${m.computed_at ? `, ${when(m.computed_at)}` : ""}.`;
-  return strip + svg + key + log
-    + `<p class="smnote">${esc(how)} Drag across the map to read each second. `
-    + `No signal = the microphone gave zeros (muted, or blocked by Windows); a quiet room never falls that low.</p>`;
+  const lanes = `<div class="smkey small"><span><i class="sw tick"></i>piece starts</span>`
+    + `<span><i class="sw tick silent"></i>silent piece</span>`
+    + ((m.pieces || []).some((p) => p.missing) ? `<span><b class="smbad">×</b>piece never arrived</span>` : "")
+    + `<span><i class="dia alert"></i>log entry: see the log below</span>`
+    + `<span>Drag across the map to read each second.</span></div>`;
+  return soundVerdict(m, md) + soundChips(md) + svg + lanes + soundHappened(m, md) + soundLog(m)
+    + `<p class="smnote">No signal = the microphone gave zeros (muted, or blocked by Windows); a quiet room never falls that low.`
+    + `${m.computed_at ? ` Measured ${when(m.computed_at)}.` : ""}</p>`;
 }
 
 function wireSoundMap(m) {
@@ -1081,12 +1171,12 @@ function wireSoundMap(m) {
   const x = (t) => L + (t / n) * (W - L - R);
   const tip = $("smTip"), hov = $("smHov"), hit = $("smHit");
   const pieces = (m.pieces || []).filter((p) => !p.missing);
-  const near = (t, span) => (m.events || []).filter((e) => Math.abs(e.at - t) <= span);
+  const near = (t, span) => (m.events || []).filter((e) => (e.phase || "during") === "during" && Math.abs(e.at - t) <= span);
   function at(t, clientX, clientY) {
     t = Math.max(0, Math.min(n - 1, Math.floor(t)));
     hov.setAttribute("x", x(t)); hov.setAttribute("width", Math.max(1.5, x(t + 1) - x(t)));
     const piece = pieces.filter((p) => p.start <= t).pop();
-    const span = Math.max(2, n * 8 / (W - L - R));   // about 8 pixels either side
+    const span = Math.max(2, n * 8 / (W - L - R));
     const lines = [`<b>${mmss(t)}</b> · ${dead[t] ? "digital silence" : `${lv[t]} dBFS`} · ${esc(SOUND_NAMES[cls[t]] || cls[t])}`];
     if (piece) lines.push(`piece ${piece.seq_no} (${mmss(piece.start)}-${mmss(piece.start + piece.seconds)})${piece.silent ? " · silent piece" : ""}`);
     (m.pieces || []).filter((p) => p.missing && Math.abs(p.start - t) <= span)
@@ -1111,31 +1201,61 @@ function wireSoundMap(m) {
   hit.addEventListener("pointermove", fromPointer);
   hit.addEventListener("pointerdown", (ev) => { hit.setPointerCapture && hit.setPointerCapture(ev.pointerId); fromPointer(ev); });
   hit.addEventListener("pointerleave", () => { tip.hidden = true; hov.setAttribute("width", 0); });
-  document.querySelectorAll("[data-smat]").forEach((li) => {
-    const go = () => at(Number(li.dataset.smat));
-    li.addEventListener("mouseenter", go);
-    li.addEventListener("focus", go);
-    li.addEventListener("click", go);
+  // The chips: hover or focus lights their stretches; a click keeps them lit.
+  let pinned = "";
+  const light = (k) => {
+    ["red", "short", "gate", "start", "quiet", "sound"].forEach((c) => svg.classList.toggle(`f-${c}`, c === k));
+    svg.classList.toggle("focused", !!k);
+  };
+  document.querySelectorAll(".smchip").forEach((b) => {
+    b.addEventListener("mouseenter", () => light(b.dataset.smk));
+    b.addEventListener("focus", () => light(b.dataset.smk));
+    b.addEventListener("mouseleave", () => light(pinned));
+    b.addEventListener("blur", () => light(pinned));
+    b.addEventListener("click", () => {
+      pinned = pinned === b.dataset.smk ? "" : b.dataset.smk;
+      document.querySelectorAll(".smchip").forEach((c) => c.setAttribute("aria-pressed", String(c.dataset.smk === pinned)));
+      document.querySelectorAll(".smwhat tbody tr").forEach((tr) => { tr.hidden = !!pinned && tr.dataset.smk !== pinned; });
+      light(pinned);
+    });
+  });
+  document.querySelectorAll("[data-smat]").forEach((el) => {
+    const go = () => at(Number(el.dataset.smat));
+    el.addEventListener("mouseenter", go);
+    el.addEventListener("focus", go);
+    el.addEventListener("click", go);
   });
 }
 
+/* While a recording is open, the map is redrawn every 15 s from the pieces. */
+let SOUND_LIVE = null;
 async function openSoundMap(id) {
   const dlg = $("soundDialog");
+  clearTimeout(SOUND_LIVE);
   $("soundWhere").textContent = "";
-  $("soundBody").innerHTML = `<p class="hint">Loading the sound map…</p>`;
+  $("soundBody").innerHTML = `<p class="smnote">Loading the sound map…</p>`;
   if (!dlg.open) {
     if (typeof dlg.showModal === "function") dlg.showModal(); else dlg.setAttribute("open", "");
   }
-  try {
-    const m = await api(`/recordings/${encodeURIComponent(id)}/sound-map`);
-    $("soundWhere").textContent = [m.hospital_id, m.pc, m.doctor_id,
-      m.patient_id ? `patient ${m.patient_id}` : "", when(m.opened_at)].filter(Boolean).join(" · ");
-    $("soundBody").innerHTML = soundMapHtml(m);
-    wireSoundMap(m);
-  } catch (e) {
-    $("soundBody").innerHTML = empty("Could not open the sound map", e.message || String(e));
-  }
+  const draw = async (first) => {
+    try {
+      const m = await api(`/recordings/${encodeURIComponent(id)}/sound-map`);
+      if (!dlg.open) return;
+      const logOpen = !first && document.querySelector("details.smlog[open]");
+      $("soundWhere").textContent = [m.hospital_id, m.pc, m.doctor_id,
+        m.patient_id ? `patient ${m.patient_id}` : "", when(m.opened_at)].filter(Boolean).join(" · ");
+      $("soundBody").innerHTML = soundMapHtml(m);
+      if (logOpen) document.querySelector("details.smlog").open = true;
+      wireSoundMap(m);
+      if (!m.closed) SOUND_LIVE = setTimeout(() => draw(false), 15000);
+    } catch (e) {
+      if (first) $("soundBody").innerHTML = empty("Could not open the sound map", e.message || String(e));
+      else SOUND_LIVE = setTimeout(() => draw(false), 30000);
+    }
+  };
+  await draw(true);
 }
+
 document.addEventListener("click", (e) => {
   const a = e.target.closest && e.target.closest("[data-soundmap]");
   if (a) { e.preventDefault(); openSoundMap(a.dataset.soundmap); }
@@ -1144,6 +1264,7 @@ document.addEventListener("keydown", (e) => {
   const a = e.target.closest && e.target.closest("[data-soundmap]");
   if (a && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openSoundMap(a.dataset.soundmap); }
 });
+$("soundDialog").addEventListener("close", () => clearTimeout(SOUND_LIVE));
 $("soundClose").addEventListener("click", () => {
   const d = $("soundDialog");
   if (d.close) d.close(); else d.removeAttribute("open");
