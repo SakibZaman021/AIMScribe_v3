@@ -157,6 +157,11 @@ def mmss(seconds: Optional[int]) -> str:
 def short_words(row: Dict[str, Any]) -> Optional[str]:
     """The Microphone cell's words, or None when there is nothing to show."""
     worst = row.get("worst")
+    # 1 Dec 2026: a recording with no sound at all is the worst case of all; it
+    # was left to the "No sound" chip and looked like any other row (96 on the
+    # real server, 74 of them Narayanganj's DESKTOP-66KK3L6).
+    if worst == "no_sound":
+        return "no sound at all"
     if worst == "to_end":
         return f"{mmss(row.get('lost_seconds'))} lost to the end"
     if worst == "cut":

@@ -427,6 +427,24 @@ async def test_the_dashboard_shows_a_link_only_on_a_recording_that_lost_its_soun
         assert rows[cut]["sound"]["words"] == "0:30 cut" and rows[cut]["sound"]["measured"]
         assert rows[rough]["sound"] == {"worst": "cut", "lost_seconds": 30, "first_lost_at": None,
                                         "words": "about 0:30 cut", "measured": False}
+        # 1 Dec 2026: no sound at all shows too, in red - measured, or from the
+        # pieces when every one is below the recorder's line (a hum of 0.4 too).
+        mute = await a_session(dbs.repo, device, opened_ago=timedelta(minutes=17))
+        hum = await a_session(dbs.repo, device, opened_ago=timedelta(minutes=16))
+        async with dbs.rec.acquire() as conn:
+            for sid in (mute, hum):
+                await conn.execute("UPDATE sessions SET patient_id = $2 WHERE session_id = $1",
+                                   sid, patient)
+            await _pieces(conn, mute, [0.0, 0.0])
+            await _pieces(conn, hum, [0.4, 0.0])
+            await sound_map.save(conn, mute, track(("z", 60)), "pieces")
+        listed = await dashboard.recordings(patient_id=patient, scope=None)
+        rows = {r["session_id"]: r for r in listed["recordings"]}
+        assert rows[mute]["sound"]["words"] == "no sound at all" and rows[mute]["sound"]["measured"]
+        assert rows[hum]["sound"] == {"worst": "no_sound", "lost_seconds": 0, "first_lost_at": None,
+                                      "words": "no sound at all", "measured": False}
+        silent = await dashboard.recordings(patient_id=patient, state="no_sound", scope=None)
+        assert {r["session_id"] for r in silent["recordings"]} == {mute, hum}
         only = await dashboard.recordings(patient_id=patient, state="sound_cut", scope=None)
         assert {r["session_id"] for r in only["recordings"]} == {cut, rough}
         facets = await dashboard.recording_facets(scope=None)

@@ -942,7 +942,7 @@ function recordUrl(r) {
 function soundLink(r) {
   const s = r.sound;
   if (!s) return "";
-  const tone = s.worst === "cut" || s.worst === "to_end" ? "bad" : "warn";
+  const tone = ["cut", "to_end", "no_sound"].includes(s.worst) ? "bad" : "warn";
   const tip = s.measured ? "Open the sound map: where the sound went"
     : "Estimated from whole silent pieces until the sound map is made. Open it";
   return `<span class="soundline"><a class="tag ${tone} soundlink" role="button" tabindex="0" `

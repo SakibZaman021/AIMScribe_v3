@@ -579,9 +579,11 @@ RECORDING_STATES: Dict[str, str] = {
     "not_jabra": f"EXISTS (SELECT 1 FROM unnest(s.microphones) m WHERE {_NOT_JABRA_MIC})",
     # 26 Nov 2026: every piece that arrived is digital silence (RMS 0) - a
     # muted or switched-off microphone, as GP-Males' built-in one on 24-25 Nov.
+    # 1 Dec 2026: below the recorder's own digital-silence line (RMS 4), not
+    # exactly 0 - three real recordings hummed at 0.1-0.7 and were missed.
     "no_sound": "EXISTS (SELECT 1 FROM segments q WHERE q.session_id = s.session_id) "
                 "AND NOT EXISTS (SELECT 1 FROM segments q WHERE q.session_id = s.session_id "
-                "AND (q.rms_mean IS NULL OR q.rms_mean > 0))",
+                "AND (q.rms_mean IS NULL OR q.rms_mean >= 4))",
     # 1 Dec 2026: the sound went after it had begun - for 10 s or more by the
     # sound map (057), or, until the map is made, a whole silent piece after
     # a piece with sound.
@@ -787,7 +789,12 @@ async def recordings(from_date: Optional[str] = Query(None, alias="from"),
                      WHERE q.session_id = s.session_id AND q.rms_mean < 4
                        AND EXISTS (SELECT 1 FROM segments p WHERE p.session_id = s.session_id
                                      AND p.seq_no < q.seq_no AND p.rms_mean >= 4))
-                       AS pieces_lost_seconds
+                       AS pieces_lost_seconds,
+                   -- 1 Dec 2026: every piece below the line - no sound at all.
+                   (EXISTS (SELECT 1 FROM segments q WHERE q.session_id = s.session_id)
+                    AND NOT EXISTS (SELECT 1 FROM segments q WHERE q.session_id = s.session_id
+                                      AND (q.rms_mean IS NULL OR q.rms_mean >= 4)))
+                       AS pieces_all_silent
               FROM sessions s
               LEFT JOIN grant_authorisations g
                      ON g.jti = s.grant_jti AND g.patient_id = s.patient_id
@@ -1061,7 +1068,7 @@ def _sound(row) -> Optional[Dict[str, Any]]:
     map when made; until then from whole silent pieces (measured False).
     """
     import sound_map
-    keys = row.keys()
+    keys = set(row.keys())        # a Record's keys() is a one-pass iterator
     found = row["sound_map"] if "sound_map" in keys else None
     if isinstance(found, str):
         found = json.loads(found)
@@ -1072,6 +1079,9 @@ def _sound(row) -> Optional[Dict[str, Any]]:
         return {"worst": found["worst"], "lost_seconds": int(found.get("lost_seconds") or 0),
                 "first_lost_at": found.get("first_lost_at"), "words": words,
                 "measured": True}
+    if "pieces_all_silent" in keys and row["pieces_all_silent"]:
+        return {"worst": "no_sound", "lost_seconds": 0, "first_lost_at": None,
+                "words": "no sound at all", "measured": False}
     lost = float(row["pieces_lost_seconds"] or 0) if "pieces_lost_seconds" in keys else 0
     if lost < 1:
         return None
