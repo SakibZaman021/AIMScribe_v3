@@ -124,7 +124,8 @@
           <span class="hint" id="recHint"></span></div>
         <div class="chips small bar" id="stateFilters" role="group" aria-label="Filter recordings by state"></div>
         <div class="scroll tall"><div id="recTable"></div></div>
-        <div class="foot">
+        <!-- 30 Nov 2026: for admins only (whoAmI shows it) -->
+        <div class="foot" id="recDeleteNote" hidden>
           <b>Delete by hand:</b> the folder is under <code>AIMS_ARCHIVE_PATH</code>
           (<code>/srv/aims/archive</code> on the UIU server). Delete the whole folder;
           the <code>.wav</code>, <code>.manifest.json</code> and clinical <code>.json</code> are inside.
