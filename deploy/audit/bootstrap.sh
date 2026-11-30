@@ -6,20 +6,20 @@
 #     cd ~/AIMScribe_v3/deploy/audit && sudo ./bootstrap.sh
 #
 # It asks for: the keys' passphrase (twice, then once more for the systemd
-# credential), Dibya's GitHub details and read-only GHCR token, the Cloudflare
-# tunnel token and Access values, and the transcript readers' emails. Secrets
-# are typed without being shown and never printed. AIMScribe itself is not
-# touched or restarted. Safe to run again: done steps are skipped, and the
+# credential) and Dibya's GitHub details and read-only GHCR token. Secrets are
+# typed without being shown and never printed. Who may open the dashboard is
+# set in the beta dashboard's People page (role: Auditor), not here. AIMScribe
+# itself is not touched or restarted. Safe to run again: done steps are skipped, and the
 # last step (the machine ID) can be finished later.
 #
 # What it makes:
 #   audit.slice                 1.5 vCPU, 2 GB, lower CPU and disk priority
 #   /srv/audit                  15 GB file system of its own (an image file)
 #   aimscribe-audit (user)      runs the agent and its read service
-#   /etc/aimscribe-audit        the agent's keys (encrypted) + readers list
+#   /etc/aimscribe-audit        the agent's keys (encrypted)
 #   /etc/audit                  compose file, settings, secrets (root only)
-#   systemd                     agent, read service, cloudflared, firewall,
-#                               deploy timer (2 min), nightly dump
+#   systemd                     agent, read service, the audit door's relay,
+#                               firewall, deploy timer (2 min), nightly dump
 # ================================================================
 set -euo pipefail
 umask 077
@@ -53,6 +53,11 @@ say "0. Checks (nothing is changed yet)"
 [ "$(id -u)" = 0 ] || stop "run it as root (sudo ./bootstrap.sh)"
 command -v docker >/dev/null && docker compose version >/dev/null || stop "Docker with compose is needed"
 command -v systemd-creds >/dev/null || stop "systemd 250 or newer is needed (systemd-creds)"
+docker inspect aims-gateway >/dev/null 2>&1 || stop "the AIMScribe gateway (aims-gateway) is not running"
+DOCKER_HOST_IP=$(ip -4 -o addr show docker0 | awk '{print $4}' | cut -d/ -f1)
+[ -n "$DOCKER_HOST_IP" ] || stop "no docker0 address (the gateway reaches the relay there)"
+EDGE_NET=$(docker network inspect aims-edge -f '{{(index .IPAM.Config 0).Subnet}}' 2>/dev/null || true)
+[ -n "$EDGE_NET" ] || stop "no aims-edge network (the gateway's)"
 [ -f "$REPO/pipeline_agent/agent.py" ] || stop "run it from the AIMScribe checkout (deploy/audit)"
 avail=$(free -m | awk '/^Mem:/ {print $7}')
 disk=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
@@ -67,7 +72,7 @@ if [ ! -f "$IMG" ]; then
 fi
 
 # ---------------------------------------------------------------- 1. software
-say "1. Software: Python libraries, jq, cosign $COSIGN_VERSION, cloudflared"
+say "1. Software: Python libraries, jq, cosign $COSIGN_VERSION"
 export DEBIAN_FRONTEND=noninteractive
 apt-get install -y -q python3-cryptography python3-requests jq curl >/dev/null
 if ! cosign version 2>/dev/null | grep -q "${COSIGN_VERSION#v}"; then
@@ -79,14 +84,6 @@ if ! cosign version 2>/dev/null | grep -q "${COSIGN_VERSION#v}"; then
         || stop "cosign's checksum does not match"
     install -m 0755 "$tmp/cosign-linux-amd64" /usr/local/bin/cosign
     rm -rf "$tmp"
-fi
-if ! command -v cloudflared >/dev/null; then      # Cloudflare's own signed apt repository
-    mkdir -p --mode=0755 /usr/share/keyrings
-    curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg -o /usr/share/keyrings/cloudflare-main.gpg
-    . /etc/os-release
-    echo "deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared $VERSION_CODENAME main" \
-        > /etc/apt/sources.list.d/cloudflared.list
-    apt-get update -q >/dev/null && apt-get install -y -q cloudflared >/dev/null
 fi
 
 # ---------------------------------------------------------------- 2. the compartment
@@ -126,7 +123,7 @@ if [ ! -f /etc/credstore.encrypted/audit-agent-passphrase ]; then
 fi
 
 # ---------------------------------------------------------------- 4. settings and secrets
-say "4. Dibya's release, Cloudflare, readers"
+say "4. Dibya's release"
 if ! keep /etc/audit/release.conf; then
     ask "Dibya's GitHub user name (for GHCR)" GH_USER
     ask "Model image on GHCR (owner/name, e.g. dibya/audit-model)" MODEL_REPO
@@ -140,43 +137,34 @@ if ! keep /etc/audit/ghcr-token; then
     ask "Dibya's GHCR token (read:packages only; not shown)" TOKEN secret
     printf '%s' "$TOKEN" > /etc/audit/ghcr-token; unset TOKEN
 fi
-if ! keep /etc/audit/cloudflared.env; then
-    ask "Cloudflare tunnel token for aimscribe-audit (not shown)" TUNNEL secret
-    printf 'TUNNEL_TOKEN=%s\n' "$TUNNEL" > /etc/audit/cloudflared.env; unset TUNNEL
-fi
 if ! keep /etc/audit/agent.env; then
     ask "AIMScribe server" SERVER "" "$BETA_SERVER"
-    ask "Cloudflare Access team (<team>.cloudflareaccess.com)" TEAM
-    ask "Cloudflare Access application AUD tag" AUD
-    printf 'AIMS_SERVER=%s\nMACHINE_ID=\nACCESS_TEAM=%s\nACCESS_AUD=%s\n' \
-        "$SERVER" "$TEAM" "$AUD" > /etc/audit/agent.env
+    printf 'AIMS_SERVER=%s\nMACHINE_ID=\n' "$SERVER" > /etc/audit/agent.env
 fi
 . /etc/audit/agent.env
 if [ ! -s /etc/audit/pg.env ]; then
     PW=$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 32)
     printf 'POSTGRES_USER=audit\nPOSTGRES_DB=audit\nPOSTGRES_PASSWORD=%s\n' "$PW" > /etc/audit/pg.env
-    printf 'PORT=8080\nDATABASE_URL=postgresql://audit:%s@postgres:5432/audit\nAIMS_READ_URL=http://172.31.20.1:7070\nCF_ACCESS_TEAM_DOMAIN=%s\nCF_ACCESS_AUD=%s\n' \
-        "$PW" "$ACCESS_TEAM" "$ACCESS_AUD" > /etc/audit/app.env
+    printf 'PORT=8080\nDATABASE_URL=postgresql://audit:%s@postgres:5432/audit\nAIMS_READ_URL=http://172.31.20.1:7070\nAIMS_TRANSCRIPT_BASE=/aimscribe/transcript/\n' \
+        "$PW" > /etc/audit/app.env
     unset PW
-fi
-READERS=/etc/aimscribe-audit/transcript-readers.txt
-if ! keep "$READERS"; then
-    ask "Transcript readers' emails, separated by commas" EMAILS
-    { echo "# who may read transcripts on the audit dashboard; one email a line"
-      tr ',' '\n' <<<"$EMAILS" | tr -d ' ' | tr 'A-Z' 'a-z' | grep '@'; } > "$READERS"
-    chown root:aimscribe-audit "$READERS"; chmod 640 "$READERS"
 fi
 chmod 600 /etc/audit/*.env /etc/audit/ghcr-token /etc/audit/release.conf
 
 # ---------------------------------------------------------------- 5. services
-say "5. Services: firewall, tunnel, deploy timer, nightly dump"
+say "5. Services: firewall, the audit door's relay, deploy timer, nightly dump"
 install -m 0644 "$HERE/compose.yml" /etc/audit/compose.yml
 install -m 0644 "$HERE/sample_inputs.json" /etc/audit/sample_inputs.json
 install -m 0755 "$HERE/audit-deploy.sh" /usr/local/sbin/audit-deploy
 install -m 0755 "$HERE/audit-firewall.sh" /usr/local/sbin/audit-firewall
 install -m 0644 "$HERE"/systemd/*.service "$HERE"/systemd/*.timer /etc/systemd/system/
+sed "s/@DOCKER_HOST_IP@/$DOCKER_HOST_IP/" "$HERE/systemd/audit-door.socket" \
+    > /etc/systemd/system/audit-door.socket
+if command -v ufw >/dev/null && ufw status | grep -q "^Status: active"; then
+    ufw allow from "$EDGE_NET" to "$DOCKER_HOST_IP" port 8445 proto tcp >/dev/null  # the gateway only
+fi
 systemctl daemon-reload
-systemctl enable --now audit-firewall.service audit-cloudflared.service \
+systemctl enable --now audit-firewall.service audit-door.socket \
     audit-deploy.timer audit-backup.timer
 
 # ---------------------------------------------------------------- 6. enrolment
@@ -205,3 +193,5 @@ fi
 say "Done"
 echo "Releases: Dibya tags vX.Y.Z; within 2 minutes 'audit-deploy status' shows it running."
 echo "Stop everything of his at once: audit-deploy stop  (jobs wait on AIMScribe)."
+echo "His dashboard: https://<this host>:8444  (TCP 8444 open in DigitalOcean's firewall)."
+echo "Who may open it: the beta dashboard's People page, role Auditor."

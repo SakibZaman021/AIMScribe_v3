@@ -126,10 +126,9 @@ Signed with the same keys (see `Server.call` in `agent.py`):
 
 - `GET /api/v2/pipeline/metrics?since=<ISO time>` returns every metrics result since then, with
   `rec`, clinic, doctor and date. It never includes patient IDs.
-- `GET /api/v2/pipeline/recordings/<rec>/transcript?viewer=<email>` returns one recording's
-  transcript when someone opens it. Each read is logged with the viewer.
+- Transcripts are not for machines: a person opens one on the audit door (section 4b).
 
-## 4b. For the audit service (30 Nov 2026)
+## 4b. For the audit service (1 Dec 2026)
 
 The audit service runs this agent in role `metrics` with `--model-url`; three more commands serve it:
 
@@ -138,13 +137,12 @@ python agent.py whoami --server https://aimscribe.iriic.uiu.ac.bd:9443
 #   the address the server sees this machine call from: enrol it with that address
 python agent.py check-model --model-url http://127.0.0.1:8000 --inputs sample_inputs.json     --expect-version v1.4.0
 #   runs the sample through the model; says whether the server would accept its answers
-python agent.py serve --server ... --machine <id> --keys ... --listen 172.31.20.1:7070     --access-team <team>.cloudflareaccess.com --access-aud <AUD tag> --readers readers.txt
-#   the dashboard's read service: GET /v1/metrics?since=&limit= and
-#   GET /v1/recordings/<rec>/transcript (needs the viewer's Cf-Access-Jwt-Assertion,
-#   checked here; the email must be in readers.txt; AIMScribe logs it as the viewer)
+python agent.py serve --server ... --machine <id> --keys ... --listen 172.31.20.1:7070
+#   the audit dashboard's metrics feed: GET /v1/metrics?since=&limit= (signed here)
 ```
 
-The transcript route on the server needs `?viewer=<email>`; `serve` adds it from the checked login.
+No machine reads transcripts. A person opens one in their own browser on the gateway's audit door
+(`https://<host>:8444/aimscribe/transcript/<rec>`), signed in as an auditor; AIMScribe logs who.
 Setting up the whole compartment: `deploy/audit/README.md`.
 
 ## 5. Changing keys (every 90 days, or at once after any doubt)

@@ -192,9 +192,8 @@ async def test_a_job_goes_from_audio_to_metrics(world):
     feed = await metrics.call("GET", "/metrics")
     assert any(r["rec"] == job["rec"] and r["metrics"] == METRICS
                for r in feed.json()["results"])
-    text = await metrics.call("GET", f"/recordings/{job['rec']}/transcript"
-                                     f"?viewer=reviewer@uiu.ac.bd")
-    assert text.json()["transcript"]["text"] == TRANSCRIPT["text"]
+    text = await metrics.call("GET", f"/recordings/{job['rec']}/transcript")
+    assert text.status_code == 404                     # no machine reads a transcript
 
     pending = await pipeline.results_pending(limit=50, _=None)
     mine = [r for r in pending["sessions"] if r["job_id"] in (job["job_id"],
@@ -452,35 +451,87 @@ async def _transcribed(world, lab):
     return job
 
 
-async def test_a_transcript_is_read_only_for_a_named_person_and_logged(world):
-    lab, metrics = await world.enrol("lab"), await world.enrol("metrics")
+async def _audit_door(world, monkeypatch, who):
+    """The portal's sign-in and the pipeline's routes on one app, as the audit door uses them."""
+    from test_db_integration import _portal_app
+    client = _portal_app(world.dbs, monkeypatch, google_email=who)
+    client._transport.app.include_router(pipeline.router)
+    return client
+
+
+async def _signed_in_as(client, who, email, next_path="/dashboard"):
+    from test_db_integration import _sign_in
+    client.cookies.clear()
+    who["value"] = email
+    return await _sign_in(client, next_path)
+
+
+async def test_an_auditor_opens_the_audit_door_and_nothing_else(world, monkeypatch):
+    lab = await world.enrol("lab")
     job = await _transcribed(world, lab)
-    url = f"/recordings/{job['rec']}/transcript"
-    for bad in ("", "?viewer=", "?viewer=nobody", "?viewer=a%20b@x"):
-        refused = await metrics.call("GET", url + bad)
-        assert refused.status_code == 422, (bad, refused.text)
-    ok = await metrics.call("GET", url + "?viewer=Reviewer@UIU.ac.bd")
-    assert ok.status_code == 200, ok.text
-    assert (await lab.call("GET", url + "?viewer=x@uiu.ac.bd")).status_code == 403
+    who = {"value": "owner@uiu.example"}
+    async with await _audit_door(world, monkeypatch, who) as client:
+        await _signed_in_as(client, who, "owner@uiu.example")
+        added = await client.post("/api/v2/admin/people", headers={"X-AIMS-Portal": "1"},
+                                  json={"email": "Reviewer@UIU.example", "role": "auditor"})
+        assert added.status_code == 200 and added.json()["role"] == "auditor", added.text
+        assert (await client.post("/api/v2/admin/people/db-login", headers={"X-AIMS-Portal": "1"},
+                                  json={"email": "reviewer@uiu.example"})).status_code == 409
+
+        # Not signed in: the door sends a browser to sign in, and back to the door.
+        client.cookies.clear()
+        page = await client.get("/auth/check-audit", headers={"Accept": "text/html"})
+        assert page.status_code == 302
+        assert page.headers["location"] == ("https://aims.test/auth/login"
+                                            "?next=/api/v2/pipeline/audit/open")
+        assert (await client.get("/auth/check-audit")).status_code == 401
+        back = await _signed_in_as(client, who, "reviewer@uiu.example",
+                                   "/api/v2/pipeline/audit/open")
+        assert back.status_code == 302 and back.headers["location"] == "/api/v2/pipeline/audit/open"
+        door = await client.get("/api/v2/pipeline/audit/open")
+        assert door.status_code == 302 and door.headers["location"] == "https://aims.test:8444/"
+
+        # The audit door: in, with their email for the dashboard.
+        ok = await client.get("/auth/check-audit")
+        assert ok.status_code == 200 and ok.headers["x-portal-email"] == "reviewer@uiu.example"
+        text = await client.get(f"/api/v2/pipeline/audit/transcript/{job['rec']}")
+        assert text.status_code == 200 and text.json()["transcript"]["text"] == TRANSCRIPT["text"]
+        # Everywhere else: not signed in, or told where their dashboard is.
+        assert (await client.get("/auth/me")).status_code == 401
+        for path in ("/api/v2/dashboard/recordings", "/dashboard", "/db/", "/api/v2/admin/people"):
+            check = await client.get("/auth/check", headers={"X-Forwarded-Uri": path})
+            assert check.status_code == 403 and "audit dashboard" in check.text, path
+        assert (await client.get("/api/v2/pipeline/admin/status")).status_code == 401
+
+        # A researcher is not an auditor.
+        await _signed_in_as(client, who, "owner@uiu.example")
+        await client.post("/api/v2/admin/people", headers={"X-AIMS-Portal": "1"},
+                          json={"email": "researcher@uiu.example", "role": "researcher"})
+        await _signed_in_as(client, who, "researcher@uiu.example")
+        assert (await client.get("/auth/check-audit")).status_code == 403
+        assert (await client.get(f"/api/v2/pipeline/audit/transcript/{job['rec']}")
+                ).status_code == 401
+
     async with world.dbs.rec.acquire() as conn:
-        rows = await conn.fetch("SELECT detail FROM audit_log WHERE event_type = "
-                                "'pipeline.transcript_read'")
-    details = [json.loads(r["detail"]) if isinstance(r["detail"], str) else r["detail"]
-               for r in rows]
-    assert {"rec": job["rec"], "viewer": "reviewer@uiu.ac.bd"} in details
+        rows = await conn.fetch("SELECT actor_type, actor_id, detail FROM audit_log "
+                                "WHERE event_type = 'pipeline.transcript_read'")
+    reads = [(r["actor_type"], r["actor_id"]) for r in rows]
+    assert ("admin", "reviewer@uiu.example") in reads
 
 
-async def test_reading_far_more_transcripts_than_usual_pages_the_administrators(world,
-                                                                               monkeypatch):
-    lab, metrics = await world.enrol("lab"), await world.enrol("metrics")
+async def test_one_person_reading_far_more_transcripts_than_usual_pages_the_administrators(
+        world, monkeypatch):
+    lab = await world.enrol("lab")
     job = await _transcribed(world, lab)
+    who = {"value": "owner@uiu.example"}
     monkeypatch.setenv("AIMS_PIPELINE_TRANSCRIPTS_PER_HOUR", "2")
-    for _ in range(3):
-        answer = await metrics.call("GET", f"/recordings/{job['rec']}/transcript"
-                                           f"?viewer=reviewer@uiu.ac.bd")
-        assert answer.status_code == 200
-    assert any(a["severity"] == "critical"
-               for a in await _alerts(world, "pipeline_unusual_reads"))
+    async with await _audit_door(world, monkeypatch, who) as client:
+        await _signed_in_as(client, who, "owner@uiu.example")      # an admin may read too
+        for _ in range(3):
+            answer = await client.get(f"/api/v2/pipeline/audit/transcript/{job['rec']}")
+            assert answer.status_code == 200, answer.text
+    alerts = await _alerts(world, "pipeline_unusual_reads")
+    assert any(a["severity"] == "critical" for a in alerts)
 
 
 async def _clear_queue(world):

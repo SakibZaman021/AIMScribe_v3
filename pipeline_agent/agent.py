@@ -36,9 +36,8 @@ What it does for every job:
     python agent.py keygen --keys /etc/aimscribe-agent      (asks for a passphrase)
     python agent.py whoami --server ...           (the address to enrol the machine with)
     python agent.py check-model --model-url http://127.0.0.1:8000 --inputs sample_inputs.json
-    python agent.py serve --server ... --machine <id> --keys ... --listen 172.31.20.1:7070 \\
-        --access-team <team>.cloudflareaccess.com --access-aud <AUD> --readers readers.txt
-                                  (the audit dashboard's read service: it holds no key)
+    python agent.py serve --server ... --machine <id> --keys ... --listen 172.31.20.1:7070
+                                  (the audit dashboard's metrics feed: it holds no key)
     python agent.py rotate --server ... --machine <id> --keys /etc/aimscribe-agent
     python agent.py run --server https://aimscribe.iriic.uiu.ac.bd \\
         --machine <id from enrolment> --keys /etc/aimscribe-agent --role lab \\
@@ -571,95 +570,15 @@ def check_model(args: argparse.Namespace) -> None:
 
 # ---------------------------------------------------------------- the read service
 
-class AccessToken:
-    """
-    A Cloudflare Access login, checked here rather than trusted: RS256 signature
-    by the team's published keys, the application's audience, the team as
-    issuer, and the time. Gives the person's email.
-    """
-
-    def __init__(self, team: str, audience: str, fetch=None, now=time.time) -> None:
-        self.team = team.strip().rstrip("/").removeprefix("https://")
-        self.audience, self.now = audience, now
-        self.fetch = fetch or (lambda url: requests.get(url, timeout=15).json())
-        self.keys: Dict[str, Any] = {}
-        self.fetched = 0.0
-        self.lock = threading.Lock()
-
-    def _key(self, kid: str):
-        from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
-        with self.lock:
-            age = self.now() - self.fetched
-            # the team's keys rotate: fetched again every 10 minutes, and at once (at
-            # most every 30 s) for a key id not seen yet
-            if not self.keys or age > 600 or (kid not in self.keys and age > 30):
-                found = self.fetch(f"https://{self.team}/cdn-cgi/access/certs")
-                self.keys = {}
-                for jwk in found.get("keys", []):
-                    if jwk.get("kty") == "RSA" and jwk.get("kid"):
-                        n = int.from_bytes(_b64(jwk["n"]), "big")
-                        e = int.from_bytes(_b64(jwk["e"]), "big")
-                        self.keys[jwk["kid"]] = RSAPublicNumbers(e, n).public_key()
-                self.fetched = self.now()
-            return self.keys.get(kid)
-
-    def email(self, token: str) -> str:
-        from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives import hashes
-        from cryptography.hazmat.primitives.asymmetric import padding
-        try:
-            head_b64, body_b64, sig_b64 = (token or "").split(".")
-            head = json.loads(_b64(head_b64))
-            claims = json.loads(_b64(body_b64))
-            signature = _b64(sig_b64)
-        except (ValueError, TypeError):
-            raise PermissionError("not a Cloudflare Access token")
-        if head.get("alg") != "RS256":
-            raise PermissionError("the token is not signed with RS256")
-        key = self._key(str(head.get("kid")))
-        if key is None:
-            raise PermissionError("the token's signing key is not the team's")
-        try:
-            key.verify(signature, f"{head_b64}.{body_b64}".encode("ascii"),
-                       padding.PKCS1v15(), hashes.SHA256())
-        except InvalidSignature:
-            raise PermissionError("the token's signature does not verify")
-        now = self.now()
-        if not isinstance(claims.get("exp"), (int, float)) or claims["exp"] < now - 60:
-            raise PermissionError("the login has expired")
-        if isinstance(claims.get("nbf"), (int, float)) and claims["nbf"] > now + 60:
-            raise PermissionError("the token is not valid yet")
-        audience = claims.get("aud")
-        audiences = audience if isinstance(audience, list) else [audience]
-        if self.audience not in audiences:
-            raise PermissionError("the token is for another application")
-        if claims.get("iss") != f"https://{self.team}":
-            raise PermissionError("the token is from another team")
-        email = str(claims.get("email") or "").strip().lower()
-        if "@" not in email:
-            raise PermissionError("the token names no email")
-        return email
-
-
-def _b64(text: str) -> bytes:
-    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
-
-
-def readers(path: Path) -> set:
-    """The transcript readers: one email a line, # for notes. Read at each request."""
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return set()
-    return {ln.split("#", 1)[0].strip().lower() for ln in lines} - {""}
-
-
-_REC = re.compile(r"^/v1/recordings/(rec_[0-9a-f]{32})/transcript$")
 _SINCE = re.compile(r"^[0-9T:.+\-Z ]{4,40}$")
 
 
-def make_read_service(server: Server, token: AccessToken, readers_file: Path):
-    """The dashboard's only way to AIMScribe: two reads, signed here; it holds no key."""
+def make_read_service(server: Server):
+    """
+    The audit dashboard's only way to AIMScribe: the metrics feed, signed here,
+    so the dashboard holds no key. Transcripts never pass this way: a person
+    opens them in their own browser on the gateway's audit door.
+    """
     from http.server import BaseHTTPRequestHandler
     from urllib.parse import parse_qs, quote, urlencode
 
@@ -716,25 +635,6 @@ def make_read_service(server: Server, token: AccessToken, readers_file: Path):
                     out["limit"] = query["limit"]
                 self._upstream("/metrics" + (f"?{urlencode(out)}" if out else ""))
                 return
-            found = _REC.match(parts.path)
-            if found:
-                try:
-                    email = token.email(self.headers.get("Cf-Access-Jwt-Assertion", ""))
-                except PermissionError as exc:
-                    self._send(401, {"detail": str(exc)})
-                    return
-                except (requests.RequestException, ValueError) as exc:
-                    self._send(502, {"detail": f"Cloudflare's keys not reached: {exc}"})
-                    return
-                if email not in readers(readers_file):
-                    log.warning("Transcript refused: %s is not a reader", email)
-                    self._send(403, {"detail": "you are not on the transcript readers list; "
-                                               "ask the AIMScribe owner"})
-                    return
-                log.info("Transcript %s read by %s", found.group(1), email)
-                self._upstream(f"/recordings/{found.group(1)}/transcript?"
-                               f"{urlencode({'viewer': email})}")
-                return
             self._send(404, {"detail": "not here"})
 
     return Handler
@@ -745,8 +645,7 @@ def serve(args: argparse.Namespace) -> None:
     keys = Keys(Path(args.keys), passphrase(), allow_plain=args.allow_plain_keys)
     server = Server(args.server, args.machine, keys, verify_tls=not args.insecure)
     host, _, port = args.listen.rpartition(":")
-    handler = make_read_service(server, AccessToken(args.access_team, args.access_aud),
-                                Path(args.readers))
+    handler = make_read_service(server)
     http = ThreadingHTTPServer((host.strip("[]"), int(port)), handler)
     log.info("Read service on %s for machine %s", args.listen, args.machine)
     http.serve_forever()
@@ -838,15 +737,11 @@ def main(argv=None) -> None:
     c.add_argument("--model-path", default="/v1/model")
     c.add_argument("--model-token-env")
     c.add_argument("--allow-remote-model", action="store_true")
-    v = sub.add_parser("serve", help="the audit dashboard's read service (metrics feed and "
-                                     "transcripts, for people logged in through Cloudflare Access)")
+    v = sub.add_parser("serve", help="the audit dashboard's read service (the metrics feed)")
     v.add_argument("--server", required=True)
     v.add_argument("--machine", required=True)
     v.add_argument("--keys", required=True)
     v.add_argument("--listen", required=True, help="address:port, e.g. 172.31.20.1:7070")
-    v.add_argument("--access-team", required=True, help="<team>.cloudflareaccess.com")
-    v.add_argument("--access-aud", required=True, help="the Access application's AUD tag")
-    v.add_argument("--readers", required=True, help="file: one transcript reader's email a line")
     v.add_argument("--insecure", action="store_true", help="tests only: skip TLS checks")
     v.add_argument("--allow-plain-keys", action="store_true",
                    help="tests only: accept unencrypted keys")

@@ -266,3 +266,54 @@ http://:6001 {
 		}
 	}
 }
+
+# ----------------------------------------------------------------
+# The audit door (deploy/audit/README.md): Dibya's prescription-audit
+# dashboard, on this name's port 8444.
+#   - Who may come in: an auditor or an admin, signed in with Google on the
+#     beta portal (/auth/check-audit); anyone else is sent to sign in or
+#     refused. The gateway hands the dashboard their email as X-Portal-Email
+#     (forward_auth sets it on every request, so a browser cannot claim one).
+#   - The dashboard never sees a login cookie: it is removed here.
+#   - Transcripts come from AIMScribe itself, with the person's own sign-in,
+#     never through the dashboard's code; each read is logged by email.
+#   - The dashboard listens on the droplet's loopback only; the compartment's
+#     relay (audit-door.socket) hands it this gateway's requests, and nobody
+#     else's. The gateway never joins the compartment's networks. Until the
+#     compartment runs: 502 here, and nothing else changes.
+# ----------------------------------------------------------------
+{$AIMS_PUBLIC_HOST}:8444 {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	request_body {
+		max_size 2MB
+	}
+
+	forward_auth {$AIMS_AUDIT_PORTAL:aimsbeta-api:6000} {
+		uri /auth/check-audit
+		copy_headers X-Portal-Email X-Portal-Role
+	}
+
+	handle /aimscribe/transcript/* {
+		uri replace /aimscribe/transcript/ /api/v2/pipeline/audit/transcript/
+		reverse_proxy {$AIMS_AUDIT_PORTAL:aimsbeta-api:6000} {
+			header_up X-Forwarded-Proto https
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle {
+		request_header -Cookie
+		request_header -Authorization
+		reverse_proxy {$AIMS_AUDIT_DASHBOARD:host.docker.internal:8445}
+	}
+}

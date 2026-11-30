@@ -37,12 +37,12 @@ services:
   dashboard:
     <<: *fence
     image: ${DASHBOARD_IMAGE:?the deploy timer sets DASHBOARD_IMAGE}
-    ports: ["127.0.0.1:8080:8080"]          # cloudflared on this host, nobody else
+    ports: ["127.0.0.1:8080:8080"]          # the audit door's relay on this host, nobody else
     networks: [audit_web]
     mem_limit: 320m
     memswap_limit: 320m
     tmpfs: ["/tmp:size=64m"]
-    env_file: /etc/audit/app.env            # DATABASE_URL, AIMS_READ_URL, CF_ACCESS_*, PORT
+    env_file: /etc/audit/app.env            # PORT, DATABASE_URL, AIMS_READ_URL, AIMS_TRANSCRIPT_BASE
     volumes: ["/srv/audit/deploy/public:/run/deploy:ro"]   # status.json + recent logs
     depends_on: [postgres]
 

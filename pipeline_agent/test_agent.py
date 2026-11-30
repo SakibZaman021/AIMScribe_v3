@@ -293,70 +293,10 @@ def test_other_refusals_never_switch_keys(tmp_path, monkeypatch, capsys):
     assert (tmp_path / "sign.next.key").exists()
 
 
-# ---- the audit service (30 Nov 2026): whoami, check-model, the read service ----
+# ---- the audit service (1 Dec 2026): whoami, check-model, the read service ----
 
-import base64 as _b64mod  # noqa: E402
 import threading as _threading  # noqa: E402
-import time as _time  # noqa: E402
 import types as _types  # noqa: E402
-
-from cryptography.hazmat.primitives import hashes as _hashes  # noqa: E402
-from cryptography.hazmat.primitives.asymmetric import padding as _padding  # noqa: E402
-from cryptography.hazmat.primitives.asymmetric import rsa as _rsa  # noqa: E402
-
-TEAM, AUD = "aimslab.cloudflareaccess.com", "aud-tag-123"
-
-
-def _u(data: bytes) -> str:
-    return _b64mod.urlsafe_b64encode(data).rstrip(b"=").decode()
-
-
-class Team:
-    """A stand-in Cloudflare Access team: its published key, and logins it signs."""
-
-    def __init__(self):
-        self.key = _rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        nums = self.key.public_key().public_numbers()
-        self.jwks = {"keys": [{"kty": "RSA", "kid": "k1", "alg": "RS256",
-                               "n": _u(nums.n.to_bytes(256, "big")),
-                               "e": _u(nums.e.to_bytes(3, "big"))}]}
-        self.fetches = 0
-
-    def fetch(self, url):
-        assert url == f"https://{TEAM}/cdn-cgi/access/certs"
-        self.fetches += 1
-        return self.jwks
-
-    def token(self, key=None, kid="k1", **claims):
-        body = {"aud": [AUD], "iss": f"https://{TEAM}", "email": "Reviewer@UIU.ac.bd",
-                "exp": int(_time.time()) + 3600, "iat": int(_time.time()), **claims}
-        head = _u(json.dumps({"alg": "RS256", "kid": kid}).encode())
-        payload = _u(json.dumps(body).encode())
-        sig = (key or self.key).sign(f"{head}.{payload}".encode(), _padding.PKCS1v15(),
-                                     _hashes.SHA256())
-        return f"{head}.{payload}.{_u(sig)}"
-
-
-def test_a_cloudflare_access_login_is_checked_not_trusted():
-    team = Team()
-    check = agent.AccessToken(TEAM, AUD, fetch=team.fetch)
-    assert check.email(team.token()) == "reviewer@uiu.ac.bd"
-    stranger = _rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    bad = {
-        "forged": team.token(key=stranger),
-        "expired": team.token(exp=int(_time.time()) - 600),
-        "other application": team.token(aud=["someone-else"]),
-        "other team": team.token(iss="https://other.cloudflareaccess.com"),
-        "no email": team.token(email=""),
-        "unknown key": team.token(kid="k9"),
-        "garbage": "not.a.token",
-        "missing": "",
-    }
-    for why, token in bad.items():
-        with pytest.raises(PermissionError):
-            check.email(token)
-            pytest.fail(why)
-    assert team.fetches <= 3                  # keys are cached, not fetched per request
 
 
 class Upstream:
@@ -370,21 +310,17 @@ class Upstream:
         return _types.SimpleNamespace(status_code=self.status, content=self.body)
 
 
-def _read_service(tmp_path, upstream, team):
+def _read_service(upstream):
     from http.server import ThreadingHTTPServer as _HTTP
-    readers = tmp_path / "readers.txt"
-    readers.write_text("# who may read transcripts\nreviewer@uiu.ac.bd\n", encoding="utf-8")
-    handler = agent.make_read_service(upstream, agent.AccessToken(TEAM, AUD, fetch=team.fetch),
-                                      readers)
-    http = _HTTP(("127.0.0.1", 0), handler)
+    http = _HTTP(("127.0.0.1", 0), agent.make_read_service(upstream))
     _threading.Thread(target=http.serve_forever, daemon=True).start()
-    return http, f"http://127.0.0.1:{http.server_address[1]}", readers
+    return http, f"http://127.0.0.1:{http.server_address[1]}"
 
 
-def test_the_read_service_passes_on_only_two_reads_and_names_the_reader(tmp_path):
+def test_the_read_service_passes_on_the_metrics_feed_and_nothing_else():
     import requests
-    team, upstream = Team(), Upstream()
-    http, url, readers = _read_service(tmp_path, upstream, team)
+    upstream = Upstream()
+    http, url = _read_service(upstream)
     try:
         ok = requests.get(f"{url}/v1/metrics?since=2026-12-03T10:15:02.118%2B06:00&limit=500")
         assert ok.status_code == 200 and ok.json() == {"results": []}
@@ -395,37 +331,23 @@ def test_the_read_service_passes_on_only_two_reads_and_names_the_reader(tmp_path
         assert upstream.paths[-1] == "/metrics?since=2026-12-03T10%3A15%3A02%2B06%3A00"
         assert requests.get(f"{url}/v1/metrics?limit=5000").status_code == 400
         assert requests.get(f"{url}/v1/metrics?since=drop%20table").status_code == 400
-
-        rec = "rec_" + "c" * 32
-        path = f"{url}/v1/recordings/{rec}/transcript"
-        assert requests.get(path).status_code == 401                      # no login
         seen = len(upstream.paths)
-        good = requests.get(path, headers={"Cf-Access-Jwt-Assertion": team.token()})
-        assert good.status_code == 200
-        assert upstream.paths[-1] == f"/recordings/{rec}/transcript?viewer=reviewer%40uiu.ac.bd"
-        other = requests.get(path, headers={"Cf-Access-Jwt-Assertion":
-                                            team.token(email="someone@uiu.ac.bd")})
-        assert other.status_code == 403 and len(upstream.paths) == seen + 1
-        readers.write_text("someone@uiu.ac.bd\n", encoding="utf-8")        # edited live
-        again = requests.get(path, headers={"Cf-Access-Jwt-Assertion":
-                                            team.token(email="someone@uiu.ac.bd")})
-        assert again.status_code == 200
-        for nowhere in ("/v1/recordings/x/transcript", "/api/v2/pipeline/claim", "/"):
-            assert requests.get(url + nowhere).status_code == 404
+        for nowhere in (f"/v1/recordings/rec_{'c' * 32}/transcript", "/api/v2/pipeline/claim",
+                        "/v1/jobs", "/"):
+            assert requests.get(url + nowhere).status_code == 404, nowhere
+        assert len(upstream.paths) == seen                  # nothing else reached AIMScribe
         assert requests.post(f"{url}/v1/metrics").status_code in (404, 405, 501)
     finally:
         http.shutdown()
 
 
-def test_an_aimscribe_refusal_is_passed_on_as_it_came(tmp_path):
+def test_an_aimscribe_refusal_is_passed_on_as_it_came():
     import requests
-    team = Team()
-    upstream = Upstream(status=404, body=b'{"detail": "no transcript yet"}')
-    http, url, _ = _read_service(tmp_path, upstream, team)
+    upstream = Upstream(status=403, body=b'{"detail": "this needs a metrics machine"}')
+    http, url = _read_service(upstream)
     try:
-        answer = requests.get(f"{url}/v1/recordings/rec_{'d' * 32}/transcript",
-                              headers={"Cf-Access-Jwt-Assertion": team.token()})
-        assert answer.status_code == 404 and answer.json()["detail"] == "no transcript yet"
+        answer = requests.get(f"{url}/v1/metrics")
+        assert answer.status_code == 403 and "metrics machine" in answer.json()["detail"]
     finally:
         http.shutdown()
 

@@ -112,3 +112,23 @@ def test_a_release_must_be_signed_by_the_release_workflow_for_a_version_tag():
 def test_the_shell_parses(script):
     assert b"\r" not in (HERE / script).read_bytes()
     subprocess.run(["bash", "-n", str(HERE / script)], check=True)
+
+
+def test_the_gateway_reaches_the_dashboard_only_through_the_relay():
+    caddy = (HERE.parent / "uiu" / "Caddyfile").read_text(encoding="utf-8")
+    door = caddy[caddy.index("{$AIMS_PUBLIC_HOST}:8444 {"):]
+    socket = (HERE / "systemd" / "audit-door.socket").read_text(encoding="utf-8")
+    proxy = (HERE / "systemd" / "audit-door.service").read_text(encoding="utf-8")
+    assert "reverse_proxy {$AIMS_AUDIT_DASHBOARD:host.docker.internal:8445}" in door
+    assert "ListenStream=@DOCKER_HOST_IP@:8445" in socket        # never 0.0.0.0
+    assert "systemd-socket-proxyd" in proxy
+    assert "127.0.0.1:8080" in proxy
+    assert SERVICES["dashboard"]["ports"] == ["127.0.0.1:8080:8080"]
+    boot = (HERE / "bootstrap.sh").read_text(encoding="utf-8")
+    assert 'ufw allow from "$EDGE_NET" to "$DOCKER_HOST_IP" port 8445' in boot
+
+
+def test_nothing_of_cloudflare_is_left():
+    for path in HERE.rglob("*"):
+        if path.is_file() and path.suffix in (".sh", ".yml", ".service", ".socket", ".timer"):
+            assert "cloudflare" not in path.read_text(encoding="utf-8").lower(), path.name

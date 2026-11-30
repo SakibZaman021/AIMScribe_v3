@@ -16,6 +16,8 @@ import re
 from pathlib import Path
 
 import pytest
+import shutil
+import subprocess
 
 yaml = pytest.importorskip("yaml")
 
@@ -44,12 +46,12 @@ def test_the_database_viewer_is_reached_only_through_the_portal():
     assert "handle_path /db/*" in CADDYFILE and "reverse_proxy dbviewer:8080" in CADDYFILE
 
 
-def test_the_gateway_opens_only_80_443_and_the_beta_port():
-    """To the world: 80, 443 and 9443 (the beta server, BETA_SERVER.md). Anything
-    else is bound to the machine's loopback."""
+def test_the_gateway_opens_only_80_443_and_the_beta_and_audit_ports():
+    """To the world: 80, 443, 9443 (the beta server, BETA_SERVER.md) and 8444
+    (the audit door, deploy/audit). Anything else is bound to the loopback."""
     public = {p.split(":")[0] for p in SERVICES["gateway"]["ports"]
               if not p.startswith("127.0.0.1:")}
-    assert public == {"80", "443", "9443"}
+    assert public == {"80", "443", "9443", "8444"}
     assert [p for p in SERVICES["gateway"]["ports"] if p.startswith("127.0.0.1:")] \
         == ["127.0.0.1:6001:6001"]
 
@@ -589,3 +591,32 @@ def test_the_api_is_given_the_erase_switches():
     env = SERVICES["api"]["environment"]
     for name in ("AIMS_ERASE_PAUSED", "AIMS_ERASE_BREAKER_SHARE", "AIMS_ERASE_BREAKER_MIN"):
         assert name in env, f"{name} is read by the API but never passed to it"
+
+
+def test_the_audit_door_needs_an_auditor_and_hides_the_login_from_the_dashboard():
+    door = CADDYFILE[CADDYFILE.index("{$AIMS_PUBLIC_HOST}:8444 {"):]
+    assert "uri /auth/check-audit" in door
+    assert "copy_headers X-Portal-Email X-Portal-Role" in door
+    dashboard = door[door.index("	handle {"):]
+    assert "request_header -Cookie" in dashboard
+    assert "request_header -Authorization" in dashboard
+    transcripts = door[door.index("handle /aimscribe/transcript/*"):door.index("	handle {")]
+    assert "/api/v2/pipeline/audit/transcript/" in transcripts
+    assert "request_header -Cookie" not in transcripts      # the person's own sign-in
+
+
+def _docker_runs() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    return subprocess.run(["docker", "info"], capture_output=True).returncode == 0
+
+
+@pytest.mark.skipif(not _docker_runs(), reason="needs Docker (GitHub's runner has it)")
+def test_caddy_itself_accepts_the_caddyfile():
+    """A Caddyfile Caddy refuses takes the whole server down at the next deploy."""
+    answer = subprocess.run(
+        ["docker", "run", "--rm", "-v", f"{HERE / 'Caddyfile'}:/etc/caddy/Caddyfile:ro",
+         "-e", "AIMS_PUBLIC_HOST=aims.example", "-e", "AIMS_ACME_EMAIL=ops@aims.example",
+         SERVICES["gateway"]["image"], "caddy", "validate", "--config", "/etc/caddy/Caddyfile",
+         "--adapter", "caddyfile"], capture_output=True, text=True, timeout=600)
+    assert answer.returncode == 0, answer.stderr[-3000:]

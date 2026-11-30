@@ -13,7 +13,8 @@ a bucket key or a database login. They work through this narrow interface:
               POST /api/v2/pipeline/jobs/{id}/results/{transcript|ner|metrics}
               POST /api/v2/pipeline/jobs/{id}/fail
               GET  /api/v2/pipeline/metrics               metrics: results for its dashboard
-              GET  /api/v2/pipeline/recordings/{rec}/transcript
+    browser   GET  /api/v2/pipeline/audit/transcript/{rec}     an auditor, on the audit door
+              GET  /api/v2/pipeline/audit/open               back to the audit door after sign-in
     worker    GET  /api/v2/pipeline/results/pending       results to seal into the copies
               POST /api/v2/pipeline/results/authorize     where to put one
               POST /api/v2/pipeline/results/complete      it is there; checked here
@@ -38,12 +39,13 @@ Every refused request is logged as an integrity alert; one that names an
 enrolled machine (a bad signature, another address, a replayed nonce, a
 revoked machine) is critical, which the server monitor pages to the
 administrators at once. So is a machine fetching far more audio than usual
-(AIMS_PIPELINE_AUDIO_PER_HOUR, default 300), or reading far more transcripts
-(AIMS_PIPELINE_TRANSCRIPTS_PER_HOUR, default 60).
+(AIMS_PIPELINE_AUDIO_PER_HOUR, default 300), or a person reading far more
+transcripts than usual (AIMS_PIPELINE_TRANSCRIPTS_PER_HOUR, default 60).
 
 30 Nov 2026 (the audit service):
-  - a transcript is read for a named person: GET .../transcript?viewer=<email>,
-    and the audit log keeps who;
+  - a transcript is read only by a person: an auditor or admin signed in on the
+    gateway's audit door (:8444), with their own Google login; the audit log
+    keeps who. No machine can read a transcript;
   - nothing moving is an alert: jobs of one kind waiting more than two hours
     with none finished in that time ('pipeline_stalled'), or a machine with
     work waiting that has not been seen for 30 minutes ('pipeline_machine_silent');
@@ -68,7 +70,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
 import api_v2
@@ -95,7 +97,6 @@ KEY_AGE_DAYS = 90
 STALL = timedelta(hours=2)                   # waiting, with nothing finished meanwhile
 SILENT = timedelta(minutes=30)               # a machine with work waiting, not seen
 STALL_ALERT_WINDOW = timedelta(hours=6)      # one alert per stall, kept current
-_VIEWER = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,189}$")
 REFUSAL_WINDOW = timedelta(hours=1)
 # Refusals that mean someone holds, or is trying, an enrolled machine's identity.
 ALARMING = {"signature", "address", "replay", "revoked"}
@@ -808,8 +809,8 @@ async def metrics_feed(since: Optional[str] = None, limit: int = 500,
         "received_at": r["received_at"].isoformat()} for r in rows]}
 
 
-async def _check_reads(machine: Dict[str, Any]) -> None:
-    """Page the administrators when a machine reads far more transcripts than usual."""
+async def _check_reads(reader: str) -> None:
+    """Page the administrators when one person reads far more transcripts than usual."""
     try:
         limit = int(os.getenv("AIMS_PIPELINE_TRANSCRIPTS_PER_HOUR", "60"))
     except ValueError:
@@ -819,31 +820,39 @@ async def _check_reads(machine: Dict[str, Any]) -> None:
             read = await conn.fetchval("""
                 SELECT count(*) FROM audit_log WHERE event_type = 'pipeline.transcript_read'
                    AND actor_id = $1 AND occurred_at > now() - interval '1 hour'
-            """, machine["name"])
+            """, reader)
         if int(read) > limit:
             await _repo().alert_once(
-                alert_type="pipeline_unusual_reads",
-                group=f"pipeline_reads:{machine['machine_id']}", window=REFUSAL_WINDOW,
-                severity="critical",
-                detail={"machine": machine["name"], "transcripts_last_hour": int(read),
-                        "limit": limit, "fix": "see who read them in the audit log; revoke "
-                                               "the machine if this is not expected"})
+                alert_type="pipeline_unusual_reads", group=f"pipeline_reads:{reader}",
+                window=REFUSAL_WINDOW, severity="critical",
+                detail={"reader": reader, "transcripts_last_hour": int(read), "limit": limit,
+                        "fix": "ask the reader; remove their auditor role if this is "
+                               "not expected"})
     except Exception as exc:
-        logger.warning("Could not check %s's transcript reads: %s", machine["name"], exc)
+        logger.warning("Could not check %s's transcript reads: %s", reader, exc)
 
 
-@router.get("/recordings/{rec}/transcript")
-async def recording_transcript(rec: str, viewer: Optional[str] = None,
-                               machine=Depends(require_machine)):
+@router.get("/audit/open")
+async def audit_open():
+    """Where Google sign-in comes back to for an auditor: on to the audit door."""
+    import portal
+    return RedirectResponse(portal.audit_url(), status_code=302)
+
+
+@router.get("/audit/transcript/{rec}")
+async def audit_transcript(rec: str, request: Request):
     """
-    One recording's transcript, when a person opens it on the audit dashboard.
-    The person's email comes with the request (the agent's read service takes it
-    from their Cloudflare Access login) and is kept in the audit log.
+    One recording's transcript, for a person on the audit dashboard. The
+    gateway's audit door sends it here with the person's own sign-in (the
+    portal cookie), never through the audit service's code; only an auditor or
+    an admin gets it, and the read is logged under their email. No machine can
+    read a transcript.
     """
-    _role(machine, "metrics")
-    viewer = (viewer or "").strip().lower()
-    if len(viewer) > 254 or not _VIEWER.match(viewer):
-        raise HTTPException(status_code=422, detail="viewer=<the reader's email> is required")
+    _on()
+    import portal
+    person = await portal.auditor_for(request)
+    if person is None:
+        raise HTTPException(status_code=401, detail="sign in to the audit dashboard first")
     if not _REC.match(rec):
         raise HTTPException(status_code=404, detail="no such recording")
     async with _repo()._acquire() as conn:
@@ -855,10 +864,10 @@ async def recording_transcript(rec: str, viewer: Optional[str] = None,
         """, rec)
     if row is None:
         raise HTTPException(status_code=404, detail="no transcript for this recording yet")
-    await _repo().audit(event_type="pipeline.transcript_read", actor_type="device",
-                        actor_id=machine["name"], session_id=row["session_id"],
-                        detail={"rec": rec, "viewer": viewer})
-    await _check_reads(machine)
+    await _repo().audit(event_type="pipeline.transcript_read", actor_type="admin",
+                        actor_id=person.email, session_id=row["session_id"],
+                        detail={"rec": rec, "role": person.role})
+    await _check_reads(person.email)
     body = row["body"]
     return {"rec": rec, "model": row["model"], "model_version": row["model_version"],
             "transcript": json.loads(body) if isinstance(body, str) else body}

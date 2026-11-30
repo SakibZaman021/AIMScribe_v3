@@ -2,7 +2,7 @@
 # ================================================================
 # Dibya's two Docker networks reach nothing outside themselves: no internet,
 # no AIMScribe container. Replies to the host (the agent calling the model,
-# cloudflared calling the dashboard) and the dashboard's calls to the read
+# the door's relay calling the dashboard) and the dashboard's calls to the read
 # service on the host itself do not pass through FORWARD, so they still work.
 # Idempotent; run by audit-firewall.service after Docker starts.
 # ================================================================

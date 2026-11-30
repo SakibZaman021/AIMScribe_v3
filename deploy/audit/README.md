@@ -1,10 +1,11 @@
 # The audit compartment (Dibya's prescription-audit service)
 
 Dibya's system compares CMED's prescription with the NER from Rahat's lab GPU and shows each
-doctor's audit on its own dashboard. It runs on droplet 1 in a compartment with hard limits,
-and Dibya holds no credential of ours: no login on the server, no DigitalOcean, Cloudflare,
-bucket or AIMScribe key. He releases by pushing a signed tag. The server pulls the release,
-checks the signature, runs it under this folder's compose file and rolls it back if it fails.
+doctor's audit on its own dashboard, at `https://aimscribe.iriic.uiu.ac.bd:8444`. It runs on
+droplet 1 in a compartment with hard limits, and Dibya holds no credential of ours: no login on
+the server, no DigitalOcean, bucket or AIMScribe key. He releases by pushing a signed tag. The
+server pulls the release, checks the signature, runs it under this folder's compose file and
+rolls it back if it fails.
 
 | Fence | Setting |
 |---|---|
@@ -13,7 +14,25 @@ checks the signature, runs it under this folder's compose file and rolls it back
 | Disk | `/srv/audit`, a 15 GB file system of its own (`/var/lib/audit.img`); images under 3 GB |
 | Network | `audit_model` 172.31.10.0/24, `audit_web` 172.31.20.0/24: no route out (`audit-firewall.sh`) |
 | Privileges | read-only, user 10001, no capabilities, no-new-privileges, 256 processes, no Docker socket |
-| Way in | Cloudflare Tunnel (`audit-cloudflared`, outbound only) + Cloudflare Access with named emails |
+| Way in | the gateway's audit door, `:8444`: Google sign-in on the beta portal as an **Auditor** (or an admin) |
+
+## The audit door, in plain terms
+
+1. A person opens `https://aimscribe.iriic.uiu.ac.bd:8444`.
+2. The gateway (Caddy) asks AIMScribe who they are (`/auth/check-audit`).
+   - Not signed in: they go to the Google sign-in, then come back.
+   - Signed in but not an auditor or admin: refused.
+3. The gateway passes the page request to Dibya's dashboard:
+   - with the person's email in `X-Portal-Email`, set by the gateway itself;
+   - without the login cookie, which is removed first.
+4. The dashboard asks for a transcript at `/aimscribe/transcript/<rec>` on the same address.
+   - The gateway sends that request to AIMScribe, not to Dibya's code, with the person's own sign-in.
+   - AIMScribe logs the read under their email.
+5. An auditor's login opens nothing else in AIMScribe: no recording dashboard, no database viewer, no admin tools.
+
+Dibya's dashboard listens only on the droplet's loopback (127.0.0.1:8080). The relay
+`audit-door.socket`, which is systemd's own socket proxy, lets the gateway reach it. The gateway
+never joins Dibya's networks.
 
 ## Files
 
@@ -23,24 +42,27 @@ checks the signature, runs it under this folder's compose file and rolls it back
 | `compose.yml` | the owner's compose file: Dibya chooses only the images (by digest) |
 | `audit-deploy.sh` | the deploy timer (`/usr/local/sbin/audit-deploy`): check, status, pin, unpin, stop, start, logs, backup |
 | `audit-firewall.sh` | the no-route-out rule for Dibya's networks |
-| `systemd/` | the slice, the agent, its read service, cloudflared, firewall, deploy timer, nightly dump |
+| `systemd/` | the slice, the agent, its read service, the door's relay, firewall, deploy timer, nightly dump |
 | `sample_inputs.json` | what `agent.py check-model` sends the model before every release goes live |
 
 ## Setting it up (owner)
 
-1. On droplet 1, read-only: `free -m` (available ≥ 3000 MB) and `df -h /` (≥ 40 GB free).
-2. Cloudflare Zero Trust:
-   - pick a domain outside uiu.ac.bd;
-   - create the tunnel `aimscribe-audit` and copy its token;
-   - add the public hostname `audit.<domain>` pointing to `http://localhost:8080`;
-   - add an Access application on it (Google login, the viewers' emails) and copy its AUD tag.
-3. After 20:30: `cd ~/AIMScribe_v3/deploy/audit && sudo ./bootstrap.sh`. Have ready:
-   - Dibya's GitHub user, his two image names and his workflow URL;
-   - his `read:packages` token;
-   - the tunnel token, the Access team name and the AUD tag;
-   - the transcript readers' emails.
-4. When it prints the agent's `sign_pubkey` and address, enrol the agent from the signed-in
-   beta dashboard's console (the snippet on the plan page), then paste the `machine_id`.
+1. On droplet 1, read-only checks:
+   - `free -m`: at least 3000 MB available;
+   - `df -h /`: at least 40 GB free.
+2. DigitalOcean → Networking → Firewalls: allow inbound TCP 8444, as was done for 9443.
+3. After 20:30, once the merge is deployed, run:
+   `cd ~/AIMScribe_v3/deploy/audit && sudo ./bootstrap.sh`
+
+   Have ready:
+   - Dibya's GitHub user name;
+   - his two image names;
+   - his release workflow URL;
+   - his `read:packages` token.
+4. When the bootstrap prints the agent's `sign_pubkey` and address:
+   - enrol the agent from the console of the signed-in beta dashboard (the snippet on the plan page);
+   - paste the `machine_id` it answers back into the bootstrap.
+5. Beta dashboard → People: add Dibya and each reviewer with the role **Auditor**.
 
 ## Day to day
 
@@ -51,13 +73,13 @@ audit-deploy pin v1.3.0             # run that release, ignore newer tags
 audit-deploy unpin
 audit-deploy stop                   # take Dibya's containers down; jobs wait on AIMScribe
 journalctl -u aimscribe-audit-agent -f
-nano /etc/aimscribe-audit/transcript-readers.txt   # read at every request, no restart
 ```
 
-Dibya sees `status.json` and `logs.txt` on his dashboard's `/ops` page: they are mounted
-read-only at `/run/deploy`.
+Dibya sees `status.json` and `logs.txt` on his dashboard's `/ops` page. They are mounted read-only
+at `/run/deploy`.
 
-Moving the compartment to a droplet of its own later takes these steps:
+To move the compartment to a droplet of its own later:
 - run the same bootstrap there;
 - point `AIMS_SERVER` at the public address;
-- enrol the agent with the new address and revoke the old one.
+- set the gateway's `AIMS_AUDIT_DASHBOARD` to that droplet;
+- enrol the agent again and revoke the old one.
