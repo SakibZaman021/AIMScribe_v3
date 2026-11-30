@@ -304,6 +304,14 @@ async def _recorders(conn, clinic: Optional[str]) -> Dict[str, Any]:
     """, clinic, environment.is_beta())
 
     offline = await _offline_periods(conn, [row["device_id"] for row in rows])
+    # 30 Nov 2026: which PCs have a recording open now (the PCs page's strip).
+    # Opened in the last 4 hours, so a recording a PC never closed (it went
+    # off mid-recording) does not count as recording for days.
+    recording = {r["device_id"] for r in await conn.fetch("""
+        SELECT DISTINCT device_id FROM sessions
+         WHERE closed_at IS NULL AND opened_at > now() - interval '4 hours'
+           AND device_id = ANY($1::uuid[])
+    """, [row["device_id"] for row in rows])}
 
     now = datetime.now(timezone.utc)
     rooms, silent, holding = [], 0, 0
@@ -335,6 +343,7 @@ async def _recorders(conn, clinic: Optional[str]) -> Dict[str, Any]:
             "approval": row["approval"],
             "registered_via": row["registered_via"],
             "silent": is_silent,
+            "recording_now": row["device_id"] in recording and not is_silent,
             "offline_periods": offline.get(row["device_id"], []),
             # U3: what this PC is holding because the server said no, and why.
             "held_count": row["held_count"] or 0,

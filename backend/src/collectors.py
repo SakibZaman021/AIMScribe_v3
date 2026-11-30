@@ -490,7 +490,8 @@ def _time(text: str) -> dtime:
 @admin_router.get("/places")
 async def list_places(_: None = Depends(api_v2.require_admin)):
     async with _pool().acquire() as conn:
-        places = await conn.fetch("SELECT * FROM places ORDER BY name")
+        # 055: a place left with no hospital and no collector is hidden (kept).
+        places = await conn.fetch("SELECT * FROM places WHERE hidden_at IS NULL ORDER BY name")
         links = await conn.fetch("SELECT place_id, hospital_id FROM place_hospitals "
                                  "WHERE removed_at IS NULL ORDER BY hospital_id")
         people = await conn.fetch("""
