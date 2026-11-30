@@ -435,7 +435,9 @@ $("clinicBoard").addEventListener("click", (e) => {
   const el = e.target.closest(".clinic");
   if (!el) return;
   const id = el.dataset.id;
-  $("clinic").value = ($("clinic").value === id) ? "" : id;   // click again to clear
+  // Click again to clear - except a data collector, who stays on their hospital.
+  const ownOnly = PORTAL && PORTAL.role === "collector";
+  $("clinic").value = ($("clinic").value === id && !ownOnly) ? "" : id;
   refresh();
 });
 
@@ -1391,6 +1393,7 @@ async function whoAmI() {
     $("who").hidden = false;
     $("signout").hidden = false;
     if (me.role === "admin") {
+      $("recDeleteNote").hidden = false;     // 30 Nov 2026: server paths, admins only
       $("peoplePanel").hidden = false;
       $("navPeople").hidden = false;
       loadPeople();
@@ -1913,6 +1916,7 @@ async function loadPeople() {
 let PEOPLE = [];
 let TEAM = null;
 let PEOPLE_TAB = "collector";
+let TEAM_HOSPITAL = "";      // 30 Nov 2026: the hospital whose collectors are shown
 const TEAM_PATH = "/api/v2/dashboard/team";
 const PEOPLE_TABS = [["admin", "Admins"], ["cmed", "CMED"], ["researcher", "Researchers"],
                      ["collector", "Data collectors"]];
@@ -1930,6 +1934,7 @@ $("peopleTabs").addEventListener("click", (e) => {
   loadPeople();
 });
 try { PEOPLE_TAB = localStorage.getItem("aims.peopleTab") || PEOPLE_TAB; } catch (err) { /* none */ }
+try { TEAM_HOSPITAL = localStorage.getItem("aims.teamHospital") || ""; } catch (err) { /* none */ }
 
 function applyPeopleSearch() {
   const q = ($("peopleSearch").value || "").trim().toLowerCase();
@@ -1970,28 +1975,44 @@ function teamHtml(data, admin) {
     return empty(admin ? "No working hospitals" : "No hospitals are assigned to you yet",
                  admin ? "" : "The owner decides which hospitals you look after.", true);
   }
-  let html = "";
-  if (admin && (data.unplaced || []).length) {
-    html += `<section class="teamhosp"><div class="head wrap"><h4>${tag("bad", "At no hospital")}</h4>`
-      + `<span class="hint">Their place covers no hospital, so they see and hear nothing. `
-      + `Add them again at their hospital below, or remove them.</span></div>${rows(data.unplaced)}</section>`;
-  }
-  hs.forEach((h) => {
-    const cs = h.collectors || [];
+  // 30 Nov 2026: one tile per hospital in a row; the chosen hospital's
+  // collectors below it - no scrolling through every hospital.
+  const unplaced = admin ? (data.unplaced || []) : [];
+  const ids = hs.map((h) => h.hospital_id).concat(unplaced.length ? ["__none"] : []);
+  if (!ids.includes(TEAM_HOSPITAL)) TEAM_HOSPITAL = unplaced.length ? "__none" : ids[0];
+  const tile = (id, name, cs, extra) => {
     const onShift = cs.filter((c) => c.on_shift).length;
-    const noTelegram = cs.filter((c) => !c.telegram).length;
-    const leads = (h.researchers || []).map((r) => esc(r.name || r.email)).join(", ") || "none";
-    html += `<section class="teamhosp"><div class="head wrap"><h4>${esc(h.name || h.hospital_id)}</h4>`
-      + `<span class="hint">${plural(cs.length, "data collector")} · ${num(onShift)} on shift now`
-      + (noTelegram ? ` · ${num(noTelegram)} without Telegram` : "")
-      + ` · researchers: ${leads}</span></div>`
-      + `<form class="peopleform body" data-tadd="${esc(h.hospital_id)}">`
-      + `<label>Google email of a new data collector at ${esc(h.name || h.hospital_id)}`
-      + `<input type="email" required autocomplete="off" placeholder="name@gmail.com"></label>`
-      + `<button type="submit" class="primary">Add data collector</button></form>`
-      + (cs.length ? rows(cs) : `<p class="hint body">No data collectors here yet.</p>`)
-      + `</section>`;
-  });
+    const gaps = cs.filter((c) => !c.telegram || !c.phone || !c.collector_code).length;
+    const tone = id === "__none" ? "bad" : !cs.length ? "warn" : gaps ? "warn" : "good";
+    return `<button type="button" class="tile ${tone}" data-thosp="${esc(id)}" aria-pressed="${TEAM_HOSPITAL === id}">`
+      + `<span class="t-value">${num(cs.length)}</span><span class="t-label">${esc(name)}</span>`
+      + `<span class="t-note">${extra || `${num(onShift)} on shift now`
+        + (gaps ? ` · ${num(gaps)} missing details` : "")}</span></button>`;
+  };
+  let html = `<div class="tiles teamtiles" role="group" aria-label="Choose a hospital">`
+    + hs.map((h) => tile(h.hospital_id, h.name || h.hospital_id, h.collectors || [])).join("")
+    + (unplaced.length ? tile("__none", "At no hospital", unplaced, "see and hear nothing") : "")
+    + `</div>`;
+  if (TEAM_HOSPITAL === "__none") {
+    return html + `<section class="teamhosp"><div class="head wrap"><h4>${tag("bad", "At no hospital")}</h4>`
+      + `<span class="hint">Their place covers no hospital, so they see and hear nothing. `
+      + `Add them again at their hospital, or remove them.</span></div>${rows(unplaced)}</section>`;
+  }
+  const h = hs.find((x) => x.hospital_id === TEAM_HOSPITAL);
+  const cs = h.collectors || [];
+  const onShift = cs.filter((c) => c.on_shift).length;
+  const noTelegram = cs.filter((c) => !c.telegram).length;
+  const leads = (h.researchers || []).map((r) => esc(r.name || r.email)).join(", ") || "none";
+  html += `<section class="teamhosp"><div class="head wrap"><h4>${esc(h.name || h.hospital_id)}</h4>`
+    + `<span class="hint">${plural(cs.length, "data collector")} · ${num(onShift)} on shift now`
+    + (noTelegram ? ` · ${num(noTelegram)} without Telegram` : "")
+    + ` · researchers: ${leads}</span></div>`
+    + `<form class="peopleform body" data-tadd="${esc(h.hospital_id)}">`
+    + `<label>Google email of a new data collector at ${esc(h.name || h.hospital_id)}`
+    + `<input type="email" required autocomplete="off" placeholder="name@gmail.com"></label>`
+    + `<button type="submit" class="primary">Add data collector</button></form>`
+    + (cs.length ? rows(cs) : `<p class="hint body">No data collectors here yet.</p>`)
+    + `</section>`;
   return html;
 }
 
@@ -2015,6 +2036,14 @@ async function loadTeam() {
 }
 
 function wireTeam(el) {
+  el.addEventListener("click", (e) => {
+    const t = e.target.closest("[data-thosp]");
+    if (!t) return;
+    TEAM_HOSPITAL = t.dataset.thosp;
+    try { localStorage.setItem("aims.teamHospital", TEAM_HOSPITAL); } catch (err) { /* none */ }
+    el.innerHTML = teamHtml(TEAM, PORTAL && PORTAL.role === "admin");
+    if (el.id === "people") applyPeopleSearch();
+  });
   el.addEventListener("submit", async (e) => {
     const f = e.target.closest("form[data-tadd]");
     if (!f) return;
@@ -2613,9 +2642,14 @@ async function start() {
     DOCTORS = doctors || [];
     // The summary's hospital list was filled before the clinics arrived.
     if (PORTAL && PORTAL.role === "admin") loadWatch();
-    $("clinic").innerHTML = `<option value="">All clinics</option>`
+    // 30 Nov 2026: a data collector is offered their own hospital only - no
+    // "All clinics" - and it is chosen from the start (the server already
+    // gives them nothing else).
+    const ownOnly = PORTAL && PORTAL.role === "collector" && CLINICS.length > 0;
+    $("clinic").innerHTML = (ownOnly ? "" : `<option value="">All clinics</option>`)
       + CLINICS.map((c) => `<option value="${esc(c.hospital_id)}">`
         + `${esc(c.name || c.hospital_id)}</option>`).join("");
+    if (ownOnly) $("clinic").value = CLINICS[0].hospital_id;
   } catch { /* refresh reports it */ }
   // A batch is audio: never for a data collector (036) or CMED staff (049).
   if (PORTAL && PORTAL.role !== "collector" && PORTAL.role !== "cmed") startBulk();
