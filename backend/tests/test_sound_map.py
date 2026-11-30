@@ -223,6 +223,65 @@ def test_the_worker_prefers_the_archive_file_and_posts_only_the_track(tmp_path, 
     assert out["track_b64"] is None
 
 
+def _archive_worker(tmp_path, monkeypatch, key=None):
+    sys.path.insert(0, str(BACKEND / "archive_worker"))
+    spec = importlib.util.spec_from_file_location("archive_worker_main",
+                                                  BACKEND / "archive_worker" / "worker.py")
+    worker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker)
+    monkeypatch.setenv("AIMS_ARCHIVE_ROOT", str(tmp_path / "archive"))
+    monkeypatch.setenv("AIMS_BACKEND_URL", "http://api:8000")
+    monkeypatch.setenv("AIMS_WORKER_KEY", "k")
+    if key:
+        monkeypatch.setenv("AIMS_COPY_KEY", base64.b64encode(key).decode())
+    w = worker.ArchiveWorker.__new__(worker.ArchiveWorker)
+    w.settings = worker.Settings()
+    return worker, w
+
+
+def test_with_the_pieces_purged_the_worker_reads_the_cloud_copy(tmp_path, monkeypatch):
+    """1 Dec: the pieces go once the copy is proven, and the WAV leaves the disk a
+    week later - the map is made from the encrypted copy, checked as a download is."""
+    key = os.urandom(32)
+    worker, w = _archive_worker(tmp_path, monkeypatch, key)
+    cloudcopy = worker.cloudcopy
+    wav = _wav(tmp_path / "visit.wav", [("s", 10), ("z", 12), ("s", 8)])
+    bound = cloudcopy.binding("S9", "audio", stem="visit")
+    sealed = cloudcopy.encrypt_file(wav, tmp_path / "visit.wav.enc", key, bound)
+    blob = sealed.path.read_bytes()
+
+    class Answer:
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, chunk_size):
+            yield blob
+
+    monkeypatch.setattr(w, "session", SimpleNamespace(get=lambda *a, **k: Answer()),
+                        raising=False)
+    session = {"session_id": "S9", "archive_relpath": None,
+               "segments": [{"seq_no": 1, "download_url": None}],
+               "copies": [{"url": "https://copies/x", "expect": bound,
+                           "plain_sha256": sealed.plain_sha256}]}
+    body = w.map_one(session)
+    assert body["source"] == "archive"
+    s = sound_map.summarise(base64.b64decode(body["track_b64"]))
+    assert s["worst"] == "cut" and s["lost_seconds"] == 12
+    assert not list((tmp_path / "archive" / ".copywork").glob("*"))   # nothing left behind
+    # A copy bound to another recording is refused, and the map says so.
+    other = dict(session, copies=[{"url": "https://copies/x",
+                                   "expect": cloudcopy.binding("S8", "audio", stem="visit"),
+                                   "plain_sha256": sealed.plain_sha256}])
+    refused = w.map_one(other)
+    assert refused["track_b64"] is None
+    assert sound_map.COPY_TRIED in refused["unavailable"]
+    # Without the copy key there is nothing to read with.
+    _, keyless = _archive_worker(tmp_path, monkeypatch)
+    monkeypatch.delenv("AIMS_COPY_KEY", raising=False)
+    keyless.settings = worker.Settings()
+    assert keyless.map_from_copies("S9", session["copies"]) is None
+
+
 # ============================================================ on Postgres
 
 try:
@@ -283,12 +342,23 @@ async def test_the_worker_endpoints_list_closed_recordings_once_and_store_the_tr
         assert out == {"status": "stored", "worst": "cut", "lost_seconds": 30}
         assert not [s for s in (await sound_map.pending(limit=50))["sessions"]
                     if s["session_id"] == sid]
-        # Unreadable audio is stored as such, so it is not asked for again.
+        # Unreadable audio is stored as such. Made before the cloud copy could be
+        # read, it is asked for once more; once the copy was tried too, not again.
         other = await a_session(dbs.repo, device, opened_ago=timedelta(minutes=20))
         async with dbs.rec.acquire() as conn:
             await _pieces(conn, other, [300.0])
+            await conn.execute("UPDATE sessions SET closed_at = now() - interval '5 minutes' "
+                               "WHERE session_id = $1", other)
         out = await sound_map.store(sound_map.TrackIn(session_id=other, unavailable="gone"))
         assert out["worst"] == "unavailable"
+
+        async def asked():
+            return {x["session_id"] for x in (await sound_map.pending(limit=50))["sessions"]}
+
+        assert other in await asked()
+        await sound_map.store(sound_map.TrackIn(
+            session_id=other, unavailable="... and " + sound_map.COPY_TRIED))
+        assert other not in await asked()
         with pytest.raises(Exception):
             await sound_map.store(sound_map.TrackIn(session_id="NOPE"))
     finally:

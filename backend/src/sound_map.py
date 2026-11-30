@@ -195,11 +195,44 @@ async def save(conn, session_id: str, track: Optional[bytes], source: str,
 
 
 def window_days() -> int:
-    """How far back the worker maps recordings (the backfill): AIMS_SOUNDMAP_DAYS."""
+    """How far back the worker maps recordings (the backfill): AIMS_SOUNDMAP_DAYS,
+    60 by default - every recording either server holds (the first is 23 Oct)."""
     try:
-        return max(1, min(365, int(os.getenv("AIMS_SOUNDMAP_DAYS", "30"))))
+        return max(1, min(365, int(os.getenv("AIMS_SOUNDMAP_DAYS", "60"))))
     except ValueError:
-        return 30
+        return 60
+
+
+# Said by a worker that also tried the cloud copy. A map stored "unavailable"
+# without these words was made before the copy could be read, and is tried again.
+COPY_TRIED = "no cloud copy could be read"
+
+
+async def _copies(session_id: str) -> List[Dict[str, Any]]:
+    """
+    The recording's cloud copies, one per patient file in order, each with a
+    short-lived link and the binding the worker checks before decrypting -
+    the same copy and check a dashboard download uses (downloads._the_copy).
+    Empty when there is no copy (not confirmed, not yet copied).
+    """
+    import asyncio
+    import downloads
+    try:
+        parts = await api_v2._repo().parts_for(session_id)
+        wanted = [p["part_no"] for p in parts] if len(parts) > 1 else [None]
+        found = [await downloads._the_copy(session_id, n) for n in wanted]
+        store = api_v2._copy_bucket("audio")
+        loop = asyncio.get_event_loop()
+        out = []
+        for c in found:
+            url = await loop.run_in_executor(None, store.get_presigned_download_url,
+                                             c["object_key"], 3600)
+            out.append({"url": url, "expect": c["expect"],
+                        "plain_sha256": c["plain_sha256"]})
+        return out
+    except Exception as exc:                         # no copy: the worker says so
+        logger.info("No cloud copy for the sound map of %s: %s", session_id, exc)
+        return []
 
 
 # ============================================================ the worker's side
@@ -226,10 +259,13 @@ async def pending(limit: int = 10, _: None = Depends(require_worker)):
                AND s.opened_at > now() - $1::interval
                AND s.confirmation IS DISTINCT FROM 'refused'
                AND EXISTS (SELECT 1 FROM segments g WHERE g.session_id = s.session_id)
-               AND NOT EXISTS (SELECT 1 FROM sound_maps m WHERE m.session_id = s.session_id)
+               AND NOT EXISTS (SELECT 1 FROM sound_maps m WHERE m.session_id = s.session_id
+                                 AND (m.worst <> 'unavailable'
+                                      OR (COALESCE(m.unavailable, '') LIKE '%' || $3 || '%'
+                                          AND m.computed_at > now() - interval '7 days')))
              ORDER BY s.closed_at DESC
              LIMIT $2
-        """, timedelta(days=window_days()), limit)
+        """, timedelta(days=window_days()), limit, COPY_TRIED)
         pieces: Dict[str, List[Dict[str, Any]]] = {}
         if rows:
             for p in await conn.fetch("""
@@ -256,8 +292,13 @@ async def pending(limit: int = 10, _: None = Depends(require_worker)):
                               "bytes": p["bytes"],
                               "duration_seconds": float(p["duration_seconds"] or 0),
                               "sha256": bytes(p["sha256"]).hex() if p["sha256"] else None})
+        # 1 Dec 2026: pieces gone (purged after the copy) - the cloud copy instead.
+        copies = (await _copies(r["session_id"])
+                  if not described or any(d["download_url"] is None for d in described)
+                  else [])
         out.append({"session_id": r["session_id"], "archive_relpath": r["archive_relpath"],
-                    "parts_count": r["parts_count"], "segments": described})
+                    "parts_count": r["parts_count"], "segments": described,
+                    "copies": copies})
     return {"sessions": out}
 
 

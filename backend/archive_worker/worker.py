@@ -345,6 +345,38 @@ class ArchiveWorker:
             self._map_retry = {k: v for k, v in self._map_retry.items() if v > now}
         return done
 
+    def map_from_copies(self, sid: str, copies: List[Dict[str, Any]]) -> Optional[bytes]:
+        """The track from the recording's cloud copies (its patient files in order),
+        or None when there are none or this worker holds no copy key."""
+        if not copies or self.settings.copy_key is None:
+            return None
+        work = self.settings.copy_work_dir
+        work.mkdir(parents=True, exist_ok=True)
+        try:
+            with tempfile.TemporaryDirectory(prefix=f"aims_map_{sid}_", dir=work) as scratch:
+                plain = []
+                for n, copy in enumerate(copies):
+                    sealed = Path(scratch) / f"copy_{n}.enc"
+                    response = self.session.get(
+                        copy["url"], stream=True, timeout=self.settings.download_timeout,
+                        headers={"X-Worker-Key": None}, verify=self.settings.verify_tls)
+                    response.raise_for_status()
+                    with open(sealed, "wb") as handle:
+                        for chunk in response.iter_content(chunk_size=1 << 20):
+                            if chunk:
+                                handle.write(chunk)
+                    wav = cloudcopy.decrypt_file(sealed, Path(scratch) / f"copy_{n}.wav",
+                                                 self.settings.copy_key, copy.get("expect"))
+                    sealed.unlink(missing_ok=True)
+                    if copy.get("plain_sha256") and \
+                            cloudcopy.sha256_file(wav) != copy["plain_sha256"]:
+                        raise CopyError("the decrypted copy does not match its fingerprint")
+                    plain.append(wav)
+                return sound_measure.track_of(plain)
+        except Exception as exc:
+            logger.warning("Sound map of %s: cloud copy not read: %s", sid, exc)
+            return None
+
     def map_one(self, session: Dict[str, Any]) -> Dict[str, Any]:
         """The track of one recording, as the body to post."""
         import base64
@@ -362,9 +394,16 @@ class ArchiveWorker:
                             "trying the pieces", sid, exc)
         segments = session.get("segments") or []
         if not segments or any(not s.get("download_url") for s in segments):
+            # 1 Dec 2026: the pieces were purged after the copy was proven and
+            # the WAV has left this disk: read the cloud copy, checked as a
+            # download is, in a scratch folder that is removed at once.
+            track = self.map_from_copies(sid, session.get("copies") or [])
+            if track is not None:
+                return {"session_id": sid, "source": "archive",
+                        "track_b64": base64.b64encode(track).decode("ascii")}
             return {"session_id": sid, "source": "pieces", "track_b64": None,
-                    "unavailable": "the pieces are no longer in the bucket and the "
-                                   "archive file is not on this disk"}
+                    "unavailable": "the pieces are no longer in the bucket, the archive "
+                                   "file is not on this disk and no cloud copy could be read"}
         with tempfile.TemporaryDirectory(prefix=f"aims_map_{sid}_") as scratch:
             paths = self.download_segments(segments, Path(scratch))
             track = sound_measure.track_of(paths)
