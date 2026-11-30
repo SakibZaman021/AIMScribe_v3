@@ -561,6 +561,10 @@ async def _copies(conn, clinic: Optional[List[str]] = None) -> Dict[str, Any]:
 
 # The Recordings panel's states beside the confirmation ones (`s` = sessions,
 # `g` = the recording's grant). One definition for the list and its counts.
+# 1 Dec 2026: a silent piece (the recorder's line, RMS 4) after a piece with sound.
+_PIECE_CUT = ("EXISTS (SELECT 1 FROM segments q WHERE q.session_id = s.session_id "
+              "AND q.rms_mean < 4 AND EXISTS (SELECT 1 FROM segments p "
+              "WHERE p.session_id = s.session_id AND p.seq_no < q.seq_no AND p.rms_mean >= 4))")
 _NOT_JABRA_MIC = "m NOT ILIKE '%jabra%' AND m NOT ILIKE 'echo cancelling speakerphone (j%'"
 RECORDING_STATES: Dict[str, str] = {
     "quarantined": "s.quarantine_reason IS NOT NULL",
@@ -578,6 +582,13 @@ RECORDING_STATES: Dict[str, str] = {
     "no_sound": "EXISTS (SELECT 1 FROM segments q WHERE q.session_id = s.session_id) "
                 "AND NOT EXISTS (SELECT 1 FROM segments q WHERE q.session_id = s.session_id "
                 "AND (q.rms_mean IS NULL OR q.rms_mean > 0))",
+    # 1 Dec 2026: the sound went after it had begun - for 10 s or more by the
+    # sound map (057), or, until the map is made, a whole silent piece after
+    # a piece with sound.
+    "sound_cut": "(EXISTS (SELECT 1 FROM sound_maps m WHERE m.session_id = s.session_id "
+                 "AND m.worst IN ('cut', 'to_end')) OR (NOT EXISTS (SELECT 1 FROM sound_maps m "
+                 "WHERE m.session_id = s.session_id AND m.track IS NOT NULL) AND " + _PIECE_CUT
+                 + "))",
 }
 _CONFIRMATIONS = ("pending", "unconfirmed", "confirmed", "refused", "expired", "legacy")
 
@@ -765,7 +776,18 @@ async def recordings(from_date: Optional[str] = Query(None, alias="from"),
                                CASE WHEN jsonb_typeof(s.manifest->'events') = 'array'
                                     THEN s.manifest->'events' ELSE '[]'::jsonb END) e
                      WHERE e->>'event' IN ('doctor_mark', 'sensitive_start', 'sensitive_end'))
-                       AS doctor_events
+                       AS doctor_events,
+                   -- 1 Dec 2026: the sound map (057), and until it is made, the
+                   -- seconds of whole silent pieces after the sound began.
+                   (SELECT json_build_object('worst', m.worst, 'lost_seconds', m.lost_seconds,
+                                             'first_lost_at', m.first_lost_at,
+                                             'source', m.source)
+                      FROM sound_maps m WHERE m.session_id = s.session_id) AS sound_map,
+                   (SELECT COALESCE(sum(q.duration_seconds), 0) FROM segments q
+                     WHERE q.session_id = s.session_id AND q.rms_mean < 4
+                       AND EXISTS (SELECT 1 FROM segments p WHERE p.session_id = s.session_id
+                                     AND p.seq_no < q.seq_no AND p.rms_mean >= 4))
+                       AS pieces_lost_seconds
               FROM sessions s
               LEFT JOIN grant_authorisations g
                      ON g.jti = s.grant_jti AND g.patient_id = s.patient_id
@@ -1027,7 +1049,35 @@ def _recording_row(row) -> Dict[str, Any]:
         # 20 Nov: its folder in the segment store, for the pieces log.
         "pieces_folder": (f"audio/{row['object_prefix'] or row['session_id']}/"
                           if "object_prefix" in row.keys() else None),
+        # 1 Dec 2026: where the sound went, if it did (sound_map.py).
+        "sound": _sound(row),
     }
+
+
+def _sound(row) -> Optional[Dict[str, Any]]:
+    """
+    The Microphone cell's sound-map words: {worst, lost_seconds, words,
+    measured}, or None when the recording kept its sound. From the worker's
+    map when made; until then from whole silent pieces (measured False).
+    """
+    import sound_map
+    keys = row.keys()
+    found = row["sound_map"] if "sound_map" in keys else None
+    if isinstance(found, str):
+        found = json.loads(found)
+    if found and found.get("worst") not in (None, "unavailable"):
+        words = sound_map.short_words(found)
+        if not words:
+            return None
+        return {"worst": found["worst"], "lost_seconds": int(found.get("lost_seconds") or 0),
+                "first_lost_at": found.get("first_lost_at"), "words": words,
+                "measured": True}
+    lost = float(row["pieces_lost_seconds"] or 0) if "pieces_lost_seconds" in keys else 0
+    if lost < 1:
+        return None
+    guess = {"worst": "cut", "lost_seconds": int(round(lost))}
+    return {**guess, "first_lost_at": None, "words": "about " + sound_map.short_words(guess),
+            "measured": False}
 
 
 DOCTOR_EVENTS = {"doctor_mark": "Stop", "sensitive_start": "Pause",
