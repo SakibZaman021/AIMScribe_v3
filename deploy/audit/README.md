@@ -16,6 +16,24 @@ rolls it back if it fails.
 | Privileges | read-only, user 10001, no capabilities, no-new-privileges, 256 processes, no Docker socket |
 | Way in | the gateway's audit door, `:8444`: Google sign-in on the beta portal as an **Auditor** (or an admin) |
 
+## AIMScribe comes first
+
+Dibya's releases and his programs can never hold AIMScribe back. The deploy timer (`audit-deploy.sh`)
+enforces this every 2 minutes:
+
+| Rule | Setting |
+|---|---|
+| A release is installed only while AIMScribe is healthy | the real API answers `127.0.0.1:6001/health/ready` |
+| ... and only with room to spare | at least 1500 MB of memory free and 15 GB free on the disk Docker uses |
+| On the real server, only while clinics are closed | 20:30 to 07:00 Dhaka (`RELEASE_WINDOW` in `release.conf`; beta: any time) |
+| After a switch, AIMScribe must stay healthy | three checks over 30 seconds, or the release is rolled back |
+| The guard | AIMScribe unhealthy, or memory below 500 MB, twice in a row (4 minutes): Dibya's containers **and** agent are switched off, so jobs wait on the server. Back on after 3 good runs in a row (6 minutes). |
+| A refused release leaves nothing behind | its images are deleted at once |
+| The owner's stop | `audit-deploy stop` switches off his containers and his agent together |
+
+The only thing these cannot separate is the machine itself: both run on one Linux and one Docker. On the
+real server, a droplet of its own for Dibya (the same `bootstrap.sh`) removes that last shared part.
+
 ## The audit door, in plain terms
 
 1. A person opens `https://aimscribe.iriic.uiu.ac.bd:8444`.

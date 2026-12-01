@@ -132,3 +132,159 @@ def test_nothing_of_cloudflare_is_left():
     for path in HERE.rglob("*"):
         if path.is_file() and path.suffix in (".sh", ".yml", ".service", ".socket", ".timer"):
             assert "cloudflare" not in path.read_text(encoding="utf-8").lower(), path.name
+
+
+# ---- 2 Dec 2026: AIMScribe comes first (the release window, the install check, the guard) ----
+
+def _bash():
+    """A Linux-style bash: GitHub's, or Git for Windows' when AUDIT_TEST_BASH names it."""
+    import os
+    chosen = os.environ.get("AUDIT_TEST_BASH")
+    if chosen:
+        return chosen
+    if sys.platform != "win32" and shutil.which("bash"):
+        return shutil.which("bash")
+    return None
+
+
+needs_bash = pytest.mark.skipif(_bash() is None, reason="needs a Linux bash (GitHub runs it)")
+
+STUBS = {
+    "curl": '#!/bin/sh\nexit "$(cat "$STUB/curl_rc" 2>/dev/null || echo 0)"\n',
+    "docker": '#!/bin/sh\necho "$*" >> "$STUB/docker.log"\n'
+              '[ "$1" = info ] && echo /var/lib/docker\nexit 0\n',
+    "df": '#!/bin/sh\necho Avail\necho "  $(cat "$STUB/free_gb")G"\n',
+    "systemctl": '#!/bin/sh\necho "$*" >> "$STUB/systemctl.log"\n',
+    "jq": "#!/bin/sh\necho '{}'\n",
+}
+
+
+class Box:
+    """The deploy script's functions, with docker, curl, df and the clock stood in."""
+
+    def __init__(self, tmp_path, server="https://aimscribe.iriic.uiu.ac.bd", window=""):
+        self.tmp = tmp_path
+        self.stub = tmp_path / "stub"
+        self.stub.mkdir()
+        for name, body in STUBS.items():
+            path = self.stub / name
+            path.write_bytes(body.encode())
+            path.chmod(0o755)
+        (tmp_path / "state" / "public").mkdir(parents=True)
+        (tmp_path / "state" / "release.env").write_text("RELEASE=v0.1.0\n")
+        (tmp_path / "agent.env").write_text(f"AIMS_SERVER={server}\nMACHINE_ID=abc\n")
+        self.window = window
+        self.set(aims_ok=True, mem_mb=4000, free_gb=60)
+
+    def set(self, aims_ok=None, mem_mb=None, free_gb=None):
+        if aims_ok is not None:
+            (self.stub / "curl_rc").write_text("0" if aims_ok else "7")
+        if mem_mb is not None:
+            (self.tmp / "meminfo").write_text(f"MemTotal: 8000000 kB\nMemAvailable: {mem_mb * 1024} kB\n")
+        if free_gb is not None:
+            (self.stub / "free_gb").write_text(str(free_gb))
+
+    def run(self, snippet):
+        import os
+
+        def unix(path):              # Git for Windows: E:/x -> /e/x (a colon would split PATH)
+            text = Path(path).as_posix()
+            return f"/{text[0].lower()}{text[2:]}" if len(text) > 1 and text[1] == ":" else text
+
+        env = {**os.environ, "STUB": unix(self.stub), "AUDIT_STATE": unix(self.tmp / "state"),
+               "AUDIT_AGENT_ENV": unix(self.tmp / "agent.env"), "AUDIT_COMPOSE": "/dev/null",
+               "MEMINFO": unix(self.tmp / "meminfo"), "RELEASE_WINDOW": self.window,
+               "STAY_SLEEP": "0"}
+        script = unix(HERE / "audit-deploy.sh")
+        out = subprocess.run([_bash(), "-c", f'export PATH="$STUB:$PATH"; source "{script}"; {snippet}'],
+                             env=env, capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr
+        return out.stdout.strip()
+
+    def log(self, name):
+        path = self.stub / f"{name}.log"
+        return path.read_text() if path.exists() else ""
+
+    def state(self, name):
+        return (self.tmp / "state" / name).exists()
+
+
+@needs_bash
+def test_on_the_real_server_releases_install_only_while_clinics_are_closed(tmp_path):
+    box = Box(tmp_path)
+    times = {"2100": "IN", "2030": "IN", "0000": "IN", "0659": "IN",
+             "0700": "OUT", "1200": "OUT", "2029": "OUT"}
+    got = box.run("; ".join(f'in_window {t} && echo {t}=IN || echo {t}=OUT' for t in times))
+    assert dict(line.split("=") for line in got.splitlines()) == times
+    assert box.run("window") == "2030-0700"
+
+
+@needs_bash
+def test_on_beta_releases_install_at_any_time_and_the_window_can_be_set(tmp_path):
+    beta = Box(tmp_path, server="https://aimscribe.iriic.uiu.ac.bd:9443")
+    assert beta.run("window; in_window 1200 && echo IN") == "any\nIN"
+    (tmp_path / "set").mkdir()
+    custom = Box(tmp_path / "set", window="0100-0500")
+    assert custom.run("in_window 0200 && echo IN; in_window 0600 || echo OUT") == "IN\nOUT"
+
+
+@needs_bash
+def test_a_release_waits_while_aimscribe_is_unwell_or_the_machine_is_short(tmp_path):
+    box = Box(tmp_path)
+    check = 'ready_to_install && echo READY || true'
+    assert box.run(check) == "READY"
+    box.set(aims_ok=False)
+    assert "AIMScribe is not healthy" in box.run(check)
+    box.set(aims_ok=True, mem_mb=1000)
+    assert "1000 MB of memory free" in box.run(check)
+    box.set(mem_mb=4000, free_gb=10)
+    assert "10 GB free; needs 15" in box.run(check)
+
+
+@needs_bash
+def test_the_guard_switches_dibya_off_while_aimscribe_suffers_and_back_on_after(tmp_path):
+    box = Box(tmp_path)
+    guard = 'guard && echo GO || echo HOLD'
+    assert box.run(guard) == "GO"                       # all well: carry on
+    box.set(aims_ok=False)
+    assert box.run(guard) == "HOLD"                     # once: could be AIMScribe's own restart
+    assert not box.state("guard-stopped") and "stop" not in box.log("docker")
+    assert box.run(guard) == "HOLD"                     # twice in a row: off
+    assert box.state("guard-stopped")
+    assert "stop model dashboard" in box.log("docker")
+    assert "stop aimscribe-audit-agent.service aimscribe-audit-read.service" in box.log("systemctl")
+    box.set(aims_ok=True)
+    for _ in range(2):
+        assert box.run(guard) == "HOLD"                 # well again, but not yet for long
+        assert box.state("guard-stopped")
+    assert box.run(guard) == "HOLD"                     # third good run: back on
+    assert not box.state("guard-stopped")
+    assert "up -d" in box.log("docker")
+    assert "start aimscribe-audit-agent.service" in box.log("systemctl")
+    assert box.run(guard) == "GO"
+
+
+@needs_bash
+def test_the_guard_also_steps_in_when_memory_runs_low(tmp_path):
+    box = Box(tmp_path)
+    box.set(mem_mb=300)
+    box.run('guard || true; guard || true')
+    assert box.state("guard-stopped")
+    assert "memory" in (tmp_path / "state" / "guard-stopped").read_text()
+
+
+@needs_bash
+def test_the_agent_is_not_started_before_it_is_enrolled(tmp_path):
+    box = Box(tmp_path)
+    (tmp_path / "agent.env").write_text("AIMS_SERVER=https://x\nMACHINE_ID=\n")
+    box.run("section_on")
+    assert "start" not in box.log("systemctl")
+
+
+def test_a_refused_release_is_deleted_at_once_and_owner_stop_also_stops_the_agent():
+    deploy = (HERE / "audit-deploy.sh").read_text(encoding="utf-8")
+    refuse = deploy[deploy.index("refuse() {"):deploy.index("prune() {")]
+    assert "prune" in refuse
+    stop = deploy[deploy.index("        stop)"):deploy.index("        start)")]
+    assert "section_off" in stop
+    assert 'elif ! stays_healthy; then' in deploy       # rolled back if AIMScribe suffers after
