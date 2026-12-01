@@ -291,3 +291,99 @@ def test_other_refusals_never_switch_keys(tmp_path, monkeypatch, capsys):
     with pytest.raises(RuntimeError):
         server.call("POST", "/claim", {})
     assert (tmp_path / "sign.next.key").exists()
+
+
+# ---- the audit service (1 Dec 2026): whoami, check-model, the read service ----
+
+import threading as _threading  # noqa: E402
+import types as _types  # noqa: E402
+
+
+class Upstream:
+    """Stands in for agent.Server: records the signed GETs the read service makes."""
+
+    def __init__(self, status=200, body=b'{"results": []}'):
+        self.machine, self.paths, self.status, self.body = "m-1", [], status, body
+
+    def raw(self, method, path, **kw):
+        self.paths.append(path)
+        return _types.SimpleNamespace(status_code=self.status, content=self.body)
+
+
+def _read_service(upstream):
+    from http.server import ThreadingHTTPServer as _HTTP
+    http = _HTTP(("127.0.0.1", 0), agent.make_read_service(upstream))
+    _threading.Thread(target=http.serve_forever, daemon=True).start()
+    return http, f"http://127.0.0.1:{http.server_address[1]}"
+
+
+def test_the_read_service_passes_on_the_metrics_feed_and_nothing_else():
+    import requests
+    upstream = Upstream()
+    http, url = _read_service(upstream)
+    try:
+        ok = requests.get(f"{url}/v1/metrics?since=2026-12-03T10:15:02.118%2B06:00&limit=500")
+        assert ok.status_code == 200 and ok.json() == {"results": []}
+        assert upstream.paths[-1] == ("/metrics?since=2026-12-03T10%3A15%3A02.118%2B06%3A00"
+                                      "&limit=500")
+        plain = requests.get(f"{url}/v1/metrics?since=2026-12-03T10:15:02+06:00")
+        assert plain.status_code == 200                                    # + sent unencoded
+        assert upstream.paths[-1] == "/metrics?since=2026-12-03T10%3A15%3A02%2B06%3A00"
+        assert requests.get(f"{url}/v1/metrics?limit=5000").status_code == 400
+        assert requests.get(f"{url}/v1/metrics?since=drop%20table").status_code == 400
+        seen = len(upstream.paths)
+        for nowhere in (f"/v1/recordings/rec_{'c' * 32}/transcript", "/api/v2/pipeline/claim",
+                        "/v1/jobs", "/"):
+            assert requests.get(url + nowhere).status_code == 404, nowhere
+        assert len(upstream.paths) == seen                  # nothing else reached AIMScribe
+        assert requests.post(f"{url}/v1/metrics").status_code in (404, 405, 501)
+    finally:
+        http.shutdown()
+
+
+def test_an_aimscribe_refusal_is_passed_on_as_it_came():
+    import requests
+    upstream = Upstream(status=403, body=b'{"detail": "this needs a metrics machine"}')
+    http, url = _read_service(upstream)
+    try:
+        answer = requests.get(f"{url}/v1/metrics")
+        assert answer.status_code == 403 and "metrics machine" in answer.json()["detail"]
+    finally:
+        http.shutdown()
+
+
+def test_the_server_tells_a_new_machine_its_address():
+    said = '{"detail": "unknown machine (this request came from 10.104.0.3)"}'
+    assert agent.address_from_refusal(said) == "10.104.0.3"
+    assert agent.address_from_refusal("unknown machine") is None
+
+
+def test_check_model_says_what_the_server_would_refuse():
+    assert agent.check_metrics({"scores": {"drug_recall": 0.5}, "details": {"x": 1}}) == []
+    assert agent.check_metrics({"scores": {}}) == []
+    problems = agent.check_metrics({"scores": {"a": "high", "b": True, "c": float("nan")},
+                                    "details": [1], "notes": "x"})
+    assert len(problems) == 5, problems
+    assert agent.check_metrics({"scores": {f"s{i}": 1 for i in range(201)}})
+    assert agent.check_metrics({"scores": {"a": 1}, "details": {"big": "x" * 300_000}})
+    assert agent.check_model_info({"model": "dibya-rx-audit", "model_version": "1.4.0"},
+                                  "v1.4.0") == []
+    assert agent.check_model_info({"model": "dibya-rx-audit", "model_version": "1.3.9"},
+                                  "v1.4.0")
+    assert agent.check_model_info({"model": "", "model_version": "1"})
+
+
+def test_check_model_runs_the_sample_through_the_model(tmp_path, capsys):
+    api = ModelAPI()
+    inputs = tmp_path / "in.json"
+    inputs.write_text(json.dumps({"job_id": "cmp_x", "rec": "rec_x", "prescription": None,
+                                  "ner": {"entities": []}}), encoding="utf-8")
+    try:
+        agent.main(["check-model", "--model-url", api.url, "--inputs", str(inputs)])
+        assert "OK" in capsys.readouterr().out
+        with pytest.raises(SystemExit):
+            agent.main(["check-model", "--model-url", api.url, "--inputs", str(inputs),
+                        "--expect-version", "v9.9.9"])
+        assert "NOT ACCEPTED" in capsys.readouterr().out
+    finally:
+        api.http.shutdown()

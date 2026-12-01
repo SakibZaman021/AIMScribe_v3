@@ -15,7 +15,8 @@ Google says who someone is; this server decides whether they may come in.
     /auth/logout     ends the session
 
 Roles: admin (everything, and managing people) and researcher (look, never
-change). Each person can also have their own read-only database login for
+change); cmed and collector (see 036, 049); auditor (056: the audit dashboard
+on the gateway's :8444 door and nothing else - /auth/check-audit). Each person can also have their own read-only database login for
 the viewer (r_<name>_<hash>), made here and usable only behind their own
 Google sign-in: the gateway passes it on as X-Portal-Db-User, and the viewer
 accepts no other name from them. Its password is shown once, never stored. The owner (AIMS_PORTAL_OWNER_EMAIL) is always an admin, so the portal
@@ -67,7 +68,12 @@ GOOGLE_ISSUERS = ["https://accounts.google.com", "accounts.google.com"]
 COOKIE = os.getenv("AIMS_PORTAL_COOKIE", "").strip() or "aims_portal"
 SESSION_SECONDS = 8 * 3600
 LOGIN_MINUTES = 10
-ROLES = ("admin", "cmed", "researcher", "collector")
+ROLES = ("admin", "cmed", "researcher", "collector", "auditor")
+# 056 (1 Dec 2026): an auditor signs in with Google like everyone else but
+# opens only the audit dashboard (the gateway's :8444 door, /auth/check-audit)
+# and its transcripts. To every other part of the server an auditor is not
+# signed in at all: person_for() never returns one.
+AUDIT_ROLES = ("auditor", "admin")
 CSRF_HEADER = "x-aims-portal"
 ADMIN_PATHS = ("/api/v2/admin",)
 # 036: what a data collector may never open - the database viewer and the
@@ -147,7 +153,25 @@ async def _audit(event: str, actor: str, detail: Dict[str, Any]) -> None:
 # ------------------------------------------------------------------ sessions
 
 async def person_for(request: Request) -> Optional[Person]:
-    """The signed-in person behind this request's cookie, or None."""
+    """The signed-in person behind this request's cookie, or None. Never an
+    auditor: an auditor's session opens the audit dashboard and nothing else."""
+    person = await _session_person(request)
+    return person if person is not None and person.role != "auditor" else None
+
+
+async def auditor_for(request: Request) -> Optional[Person]:
+    """The signed-in person, if they may open the audit dashboard (auditor or admin)."""
+    person = await _session_person(request)
+    return person if person is not None and person.role in AUDIT_ROLES else None
+
+
+def audit_url() -> str:
+    """Where the audit dashboard is: AIMS_AUDIT_URL, or this host on port 8444."""
+    return _env("AIMS_AUDIT_URL") or \
+        "https://" + _env("AIMS_PUBLIC_HOST").split(":", 1)[0] + ":8444/"
+
+
+async def _session_person(request: Request) -> Optional[Person]:
     token = request.cookies.get(COOKIE) or ""
     if not token or len(token) > 200:
         return None
@@ -341,6 +365,13 @@ async def check(request: Request):
     """
     uri = request.headers.get("x-forwarded-uri") or "/"
     person = await person_for(request)
+    if person is None and await auditor_for(request) is not None:
+        detail = f"an auditor opens the audit dashboard only: {audit_url()}"
+        if _wants_page(request):
+            return _page("The audit dashboard is elsewhere",
+                         f"<p>Your login opens the audit dashboard: <a href='{html.escape(audit_url())}'>"
+                         f"{html.escape(audit_url())}</a></p>", status=403)
+        return JSONResponse(status_code=403, content={"detail": detail})
     if person is None:
         if _wants_page(request):
             return RedirectResponse("/auth/login?next=" + quote(safe_next(uri), safe="/"),
@@ -359,12 +390,35 @@ async def check(request: Request):
     return JSONResponse(content={"ok": True}, headers=headers)
 
 
+@router.get("/auth/check-audit")
+async def check_audit(request: Request):
+    """
+    The gateway's forward_auth before everything on the audit door (:8444):
+    an auditor or an admin, signed in, passes with their email (the gateway
+    hands it to the audit dashboard as X-Portal-Email, after dropping any the
+    browser sent). Not signed in: to this server's Google sign-in, which comes
+    back to the audit door. Anyone else signed in: 403.
+    """
+    person = await auditor_for(request)
+    if person is None:
+        if await _session_person(request) is not None:
+            return JSONResponse(status_code=403,
+                                content={"detail": "the audit dashboard is for auditors; "
+                                                   "ask the AIMScribe owner"})
+        if _wants_page(request):
+            return RedirectResponse(_base() + "/auth/login?next=/api/v2/pipeline/audit/open",
+                                    status_code=302)
+        return JSONResponse(status_code=401, content={"detail": "sign in first"})
+    return JSONResponse(content={"ok": True},
+                        headers={"X-Portal-Email": person.email, "X-Portal-Role": person.role})
+
+
 # ------------------------------------------------------------------ people (admins)
 
 class PersonRequest(BaseModel):
     email: str = Field(..., min_length=5, max_length=254,
                        pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-    role: str = Field("researcher", pattern=r"^(admin|cmed|researcher|collector)$")
+    role: str = Field("researcher", pattern=r"^(admin|cmed|researcher|collector|auditor)$")
     # 036: required for a data collector, ignored for the other roles.
     place_id: Optional[int] = None
 
@@ -541,9 +595,9 @@ async def set_db_login(body: RemoveRequest, request: Request, _: None = _admin()
         raise HTTPException(status_code=404, detail="no such person")
     async with _pool().acquire() as conn:
         role = await conn.fetchval("SELECT role FROM portal_people WHERE email = $1", email)
-    if role in ("collector", "cmed"):
-        raise HTTPException(status_code=409, detail="a data collector or a CMED staff member "
-                                                    "has no database login")
+    if role in ("collector", "cmed", "auditor"):
+        raise HTTPException(status_code=409, detail="a data collector, a CMED staff member or "
+                                                    "an auditor has no database login")
     return {"email": email, **await _set_db_login(email, await _actor(request))}
 
 

@@ -55,6 +55,8 @@ services:
       - "443:443/udp"          # HTTP/3
       # The beta server (BETA_SERVER.md), the same name on its own port.
       - "9443:9443"
+      # The audit door (deploy/audit): the prescription-audit dashboard.
+      - "8444:8444"
       # The lab's door: admin routes and the dashboard, on this machine's
       # loopback only - reached from the server itself or an SSH tunnel.
       - "127.0.0.1:6001:6001"
@@ -65,6 +67,9 @@ services:
       # ranges, separated by spaces. Unset means nobody from outside - the
       # gateway answers 403 - which is the safe way for this to fail.
       AIMS_ADMIN_ALLOW: ${AIMS_ADMIN_ALLOW:-0.0.0.0/0 ::/0}
+    # The audit door's relay on this machine (deploy/audit, audit-door.socket).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data           # certificates and their renewals

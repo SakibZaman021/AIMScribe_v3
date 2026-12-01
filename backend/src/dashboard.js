@@ -2220,13 +2220,14 @@ async function loadPeople() {
             : ""))
         + td("Role", p.role === "admin" ? tag("warn", "Admin")
           : p.role === "cmed" ? tag("info", "CMED") + `<br><span class="hint">JSON only, no audio</span>`
+          : p.role === "auditor" ? tag("info", "Auditor") + `<br><span class="hint">audit dashboard only</span>`
           : p.role === "collector" ? tag("info", "Data collector")
             + (p.place ? `<br><span class="hint">${esc(p.place)}</span>` : "")
           : tag("good", "Researcher"))
         + td("Looks after", watchCell(p))
         + td("Given by", esc(p.added_by || ""))
         + td("Last signed in", esc(when(p.last_signed_in)))
-        + td("Database login", p.role === "collector" || p.role === "cmed"
+        + td("Database login", p.role === "collector" || p.role === "cmed" || p.role === "auditor"
           ? `<span class="hint">none</span>`
           : (p.db_user ? `<code>${esc(p.db_user)}</code><br>` : "")
           + `<button type="button" class="chip" data-dblogin="${esc(p.email)}">`

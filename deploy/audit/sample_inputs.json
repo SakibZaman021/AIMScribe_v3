@@ -1,0 +1,25 @@
+{
+  "job_id": "cmp_5d0c2c1e9a7b4f3f8e61c0a2b7d94e10",
+  "rec": "rec_9b1c7a5e3d2f4a60b8c9e1f0a2d3c4b5",
+  "prescription": {
+    "version": 2,
+    "issued_at": "2026-11-28T10:42:11+06:00",
+    "advice": "Drink plenty of water. Rest for three days.",
+    "follow_up_date": "2026-12-05",
+    "notes": null,
+    "diagnoses": ["Acute pharyngitis"],
+    "investigations": ["CBC"],
+    "items": [
+      {"line_no": 1, "drug": "Tab. Napa 500 mg", "dose": "1+1+1",
+       "frequency": "three times a day", "duration": "5 days", "instructions": "after meals"},
+      {"line_no": 2, "drug": "Tab. Fexo 120 mg", "dose": "0+0+1",
+       "frequency": "at night", "duration": "7 days", "instructions": null}
+    ],
+    "findings": [{"section": "vitals", "item": "bp", "value": "120/80", "detail": null}]
+  },
+  "ner": {"entities": [
+    {"type": "drug", "text": "নাপা", "start": 212, "end": 216, "normalized": "paracetamol", "confidence": 0.93},
+    {"type": "dose", "text": "দিনে তিনবার", "start": 217, "end": 228, "confidence": 0.88},
+    {"type": "diagnosis", "text": "গলা ব্যথা", "start": 40, "end": 49, "confidence": 0.71}
+  ]}
+}

@@ -243,6 +243,9 @@ REQUIRED: List[Tuple[str, str, str, str]] = [
     # Without it the team page (researchers adding collectors) fails.
     ("055_v3_team_by_hospital.sql", "recordings", "column places.hidden_at",
      _column("places", "hidden_at")),
+    # Without it nobody can be given the auditor role (the audit dashboard only).
+    ("056_v3_auditor_role.sql", "recordings", "role 'auditor' allowed",
+     _check_allows("portal_people", "role", "auditor")),
     # Without it the sound map cannot be stored or shown.
     ("057_v3_sound_map.sql", "recordings", "table sound_maps", _table("sound_maps")),
     ("clinical/001_aims_clinical.sql", "clinical", "table encounters", _table("encounters")),

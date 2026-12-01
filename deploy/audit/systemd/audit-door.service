@@ -1,0 +1,13 @@
+[Unit]
+Description=Audit door relay (the gateway to the audit dashboard)
+Requires=audit-door.socket
+After=audit-door.socket
+
+[Service]
+Slice=audit.slice
+DynamicUser=yes
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=10min 127.0.0.1:8080
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes

@@ -193,7 +193,7 @@ async def test_a_job_goes_from_audio_to_metrics(world):
     assert any(r["rec"] == job["rec"] and r["metrics"] == METRICS
                for r in feed.json()["results"])
     text = await metrics.call("GET", f"/recordings/{job['rec']}/transcript")
-    assert text.json()["transcript"]["text"] == TRANSCRIPT["text"]
+    assert text.status_code == 404                     # no machine reads a transcript
 
     pending = await pipeline.results_pending(limit=50, _=None)
     mine = [r for r in pending["sessions"] if r["job_id"] in (job["job_id"],
@@ -437,3 +437,169 @@ def test_the_agent_and_the_server_agree_on_the_key_change_proof():
         pipeline.rotation_message(m, sign_hex, box_hex)
     assert agent.ROTATE_DOMAIN == pipeline.ROTATE_DOMAIN
     assert agent.SIGNATURE_DOMAIN == pipeline.SIGNATURE_DOMAIN
+
+
+# ---- the audit service (30 Nov 2026): named reads, stall alerts, whoami ----
+
+async def _transcribed(world, lab):
+    """A recording with the lab's transcript and NER accepted."""
+    _, _, job = await _claimed(world, lab)
+    for kind, data in (("transcript", TRANSCRIPT), ("ner", NER)):
+        answer = await lab.call("POST", f"/jobs/{job['job_id']}/results/{kind}",
+                                _result(job, data))
+        assert answer.status_code == 200, answer.text
+    return job
+
+
+async def _audit_door(world, monkeypatch, who):
+    """The portal's sign-in and the pipeline's routes on one app, as the audit door uses them."""
+    from test_db_integration import _portal_app
+    client = _portal_app(world.dbs, monkeypatch, google_email=who)
+    client._transport.app.include_router(pipeline.router)
+    return client
+
+
+async def _signed_in_as(client, who, email, next_path="/dashboard"):
+    from test_db_integration import _sign_in
+    client.cookies.clear()
+    who["value"] = email
+    return await _sign_in(client, next_path)
+
+
+async def test_an_auditor_opens_the_audit_door_and_nothing_else(world, monkeypatch):
+    lab = await world.enrol("lab")
+    job = await _transcribed(world, lab)
+    who = {"value": "owner@uiu.example"}
+    async with await _audit_door(world, monkeypatch, who) as client:
+        await _signed_in_as(client, who, "owner@uiu.example")
+        added = await client.post("/api/v2/admin/people", headers={"X-AIMS-Portal": "1"},
+                                  json={"email": "Reviewer@UIU.example", "role": "auditor"})
+        assert added.status_code == 200 and added.json()["role"] == "auditor", added.text
+        assert (await client.post("/api/v2/admin/people/db-login", headers={"X-AIMS-Portal": "1"},
+                                  json={"email": "reviewer@uiu.example"})).status_code == 409
+
+        # Not signed in: the door sends a browser to sign in, and back to the door.
+        client.cookies.clear()
+        page = await client.get("/auth/check-audit", headers={"Accept": "text/html"})
+        assert page.status_code == 302
+        assert page.headers["location"] == ("https://aims.test/auth/login"
+                                            "?next=/api/v2/pipeline/audit/open")
+        assert (await client.get("/auth/check-audit")).status_code == 401
+        back = await _signed_in_as(client, who, "reviewer@uiu.example",
+                                   "/api/v2/pipeline/audit/open")
+        assert back.status_code == 302 and back.headers["location"] == "/api/v2/pipeline/audit/open"
+        door = await client.get("/api/v2/pipeline/audit/open")
+        assert door.status_code == 302 and door.headers["location"] == "https://aims.test:8444/"
+
+        # The audit door: in, with their email for the dashboard.
+        ok = await client.get("/auth/check-audit")
+        assert ok.status_code == 200 and ok.headers["x-portal-email"] == "reviewer@uiu.example"
+        text = await client.get(f"/api/v2/pipeline/audit/transcript/{job['rec']}")
+        assert text.status_code == 200 and text.json()["transcript"]["text"] == TRANSCRIPT["text"]
+        # Everywhere else: not signed in, or told where their dashboard is.
+        assert (await client.get("/auth/me")).status_code == 401
+        for path in ("/api/v2/dashboard/recordings", "/dashboard", "/db/", "/api/v2/admin/people"):
+            check = await client.get("/auth/check", headers={"X-Forwarded-Uri": path})
+            assert check.status_code == 403 and "audit dashboard" in check.text, path
+        assert (await client.get("/api/v2/pipeline/admin/status")).status_code == 401
+
+        # A researcher is not an auditor.
+        await _signed_in_as(client, who, "owner@uiu.example")
+        await client.post("/api/v2/admin/people", headers={"X-AIMS-Portal": "1"},
+                          json={"email": "researcher@uiu.example", "role": "researcher"})
+        await _signed_in_as(client, who, "researcher@uiu.example")
+        assert (await client.get("/auth/check-audit")).status_code == 403
+        assert (await client.get(f"/api/v2/pipeline/audit/transcript/{job['rec']}")
+                ).status_code == 401
+
+    async with world.dbs.rec.acquire() as conn:
+        rows = await conn.fetch("SELECT actor_type, actor_id, detail FROM audit_log "
+                                "WHERE event_type = 'pipeline.transcript_read'")
+    reads = [(r["actor_type"], r["actor_id"]) for r in rows]
+    assert ("admin", "reviewer@uiu.example") in reads
+
+
+async def test_one_person_reading_far_more_transcripts_than_usual_pages_the_administrators(
+        world, monkeypatch):
+    lab = await world.enrol("lab")
+    job = await _transcribed(world, lab)
+    who = {"value": "owner@uiu.example"}
+    monkeypatch.setenv("AIMS_PIPELINE_TRANSCRIPTS_PER_HOUR", "2")
+    async with await _audit_door(world, monkeypatch, who) as client:
+        await _signed_in_as(client, who, "owner@uiu.example")      # an admin may read too
+        for _ in range(3):
+            answer = await client.get(f"/api/v2/pipeline/audit/transcript/{job['rec']}")
+            assert answer.status_code == 200, answer.text
+    alerts = await _alerts(world, "pipeline_unusual_reads")
+    assert any(a["severity"] == "critical" for a in alerts)
+
+
+async def _clear_queue(world):
+    async with world.dbs.rec.acquire() as conn:      # other tests' jobs aside
+        await conn.execute("UPDATE pipeline_jobs SET state = 'parked' WHERE state IN "
+                           "('ready', 'leased')")
+        await conn.execute("UPDATE pipeline_jobs SET done_at = now() - interval '1 day' "
+                           "WHERE done_at IS NOT NULL")
+        await conn.execute("UPDATE pipeline_machines SET revoked_at = now() "
+                           "WHERE revoked_at IS NULL")
+        await conn.execute("DELETE FROM integrity_alerts WHERE alert_type IN "
+                           "('pipeline_stalled', 'pipeline_machine_silent')")
+
+
+async def test_nothing_moving_for_two_hours_is_an_alert_but_a_long_queue_is_not(world):
+    await _clear_queue(world)
+    sid, _ = await world.recording()
+    await pipeline.sweep(force=True)
+    async with world.dbs.rec.acquire() as conn:
+        await conn.execute("UPDATE pipeline_jobs SET created_at = now() - interval '3 hours' "
+                           "WHERE session_id = $1", sid)
+    found = await pipeline.stall_alerts()
+    assert found["stalled"] == ["lab"]
+    stalled = await _alerts(world, "pipeline_stalled")
+    assert len(stalled) == 1 and stalled[0]["severity"] == "warning"
+
+    # a lab job finished an hour ago: the queue is moving, just long
+    await _clear_queue(world)
+    old, _ = await world.recording()
+    busy, _ = await world.recording()
+    await pipeline.sweep(force=True)
+    async with world.dbs.rec.acquire() as conn:
+        await conn.execute("UPDATE pipeline_jobs SET created_at = now() - interval '3 hours' "
+                           "WHERE session_id = $1", old)
+        await conn.execute("UPDATE pipeline_jobs SET state = 'done', done_at = now() - "
+                           "interval '1 hour' WHERE session_id = $1", busy)
+    assert (await pipeline.stall_alerts())["stalled"] == []
+
+
+async def test_a_machine_with_work_waiting_that_is_not_seen_is_an_alert(world):
+    await _clear_queue(world)
+    lab = await world.enrol("lab")
+    await world.recording()
+    await pipeline.sweep(force=True)
+    assert (await pipeline.stall_alerts())["silent"] == []      # just enrolled
+    async with world.dbs.rec.acquire() as conn:
+        await conn.execute("UPDATE pipeline_machines SET enrolled_at = now() - interval "
+                           "'2 hours', last_seen_at = now() - interval '45 minutes' "
+                           "WHERE machine_id = $1", uuid.UUID(lab.id))
+    found = await pipeline.stall_alerts()
+    assert len(found["silent"]) == 1
+    assert (await lab.call("POST", "/claim", {"max": 1, "wait": 0})).status_code == 200
+    await _clear_queue(world)
+
+
+async def test_the_workers_pass_queues_jobs_with_no_machine_connected(world):
+    sid, _ = await world.recording()
+    pipeline._last_sweep = 0.0
+    await pipeline.results_pending(limit=10, _=None)
+    async with world.dbs.rec.acquire() as conn:
+        queued = await conn.fetchval("SELECT count(*) FROM pipeline_jobs WHERE kind = 'lab' "
+                                     "AND session_id = $1", sid)
+    assert queued == 1
+
+
+async def test_an_unknown_machine_learns_the_address_it_calls_from(world):
+    stranger = Machine(world.client, str(uuid.uuid4()), Ed25519PrivateKey.generate())
+    answer = await stranger.call("POST", "/claim", {"max": 1, "wait": 0})
+    assert answer.status_code == 401
+    assert "this request came from 127.0.0.1" in answer.json()["detail"]
+    assert agent.address_from_refusal(answer.text) == "127.0.0.1"
