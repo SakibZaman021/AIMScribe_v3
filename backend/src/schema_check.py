@@ -246,6 +246,8 @@ REQUIRED: List[Tuple[str, str, str, str]] = [
     # Without it nobody can be given the auditor role (the audit dashboard only).
     ("056_v3_auditor_role.sql", "recordings", "role 'auditor' allowed",
      _check_allows("portal_people", "role", "auditor")),
+    # Without it the sound map cannot be stored or shown.
+    ("057_v3_sound_map.sql", "recordings", "table sound_maps", _table("sound_maps")),
     ("clinical/001_aims_clinical.sql", "clinical", "table encounters", _table("encounters")),
     # Without it a visit's files are not registered and v_visit_folder is missing.
     ("clinical/006_visit_folder.sql", "clinical", "table visit_objects",

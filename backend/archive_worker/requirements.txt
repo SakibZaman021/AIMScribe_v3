@@ -18,3 +18,7 @@ soundfile>=0.12.1
 
 # AES-256-GCM for the copy, encrypted here before it leaves UIU (SRS-DAT-08).
 cryptography>=42.0.0
+
+# The sound map (sound_measure.py): a level a second from the audio. soundfile
+# already brings it in; named here because the worker now imports it itself.
+numpy>=1.26

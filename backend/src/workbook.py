@@ -168,7 +168,14 @@ async def gather(conn, hospital_id: str, start: datetime, end: datetime) -> Dict
                (SELECT count(*) FROM integrity_alerts a WHERE a.session_id = s.session_id
                   AND a.alert_type = 'microphone_switched') AS switches,
                EXISTS (SELECT 1 FROM integrity_alerts a WHERE a.session_id = s.session_id
-                         AND a.alert_type = 'silent_session') AS no_sound,
+                         AND a.alert_type = 'silent_session')
+               -- 1 Dec 2026: "no sound" only when no piece had sound; part-way
+               -- losses are the sound map's (the two columns after it).
+               AND NOT EXISTS (SELECT 1 FROM segments x WHERE x.session_id = s.session_id
+                                 AND x.rms_mean >= 4) AS no_sound,
+               (SELECT m.worst FROM sound_maps m WHERE m.session_id = s.session_id) AS sound_worst,
+               (SELECT m.lost_seconds FROM sound_maps m
+                 WHERE m.session_id = s.session_id) AS sound_lost,
                EXISTS (SELECT 1 FROM devices dv, jsonb_array_elements(
                            COALESCE(dv.held_sessions, '[]'::jsonb)) h
                         WHERE dv.device_id = s.device_id
@@ -401,7 +408,7 @@ SUMMARY_COLUMNS = [
     ("Still on doctor's PC", 12), ("Pieces on server, not joined", 13), ("Archived", 10),
     ("Cloud copy", 10), ("CMED confirmed", 11), ("API 2 got", 9), ("API 2 missing", 9),
     ("API 3 got", 9), ("API 3 missing", 9), ("Jabra", 8), ("Not Jabra", 9),
-    ("No sound", 9), ("Normal end", 9)] + [(name, 12) for _, name in EARLY_COLUMNS] + [
+    ("No sound", 9), ("Sound cut", 9), ("Min lost", 9), ("Normal end", 9)] + [(name, 12) for _, name in EARLY_COLUMNS] + [
     ("Refused", 9), ("Files paused", 9), ("Pauses", 8), ("Paused min", 9), ("Alerts", 8)]
 
 
@@ -409,8 +416,10 @@ def _summary_row(recs: List[Dict[str, Any]]) -> List[Any]:
     early = {key: 0 for key, _ in EARLY_COLUMNS}
     counts = {k: 0 for k in ("pc", "server", "archived", "cloud", "confirmed", "api2", "api2_missing",
                              "api3", "api3_missing", "jabra", "not_jabra", "no_sound",
-                             "normal", "refused", "files_paused", "pauses", "alerts")}
+                             "normal", "refused", "files_paused", "pauses", "alerts",
+                             "sound_cut")}
     paused_s = 0.0
+    lost_s = 0
     for r in recs:
         place = where(r)
         if place["state"] == "pc":
@@ -433,6 +442,10 @@ def _summary_row(recs: List[Dict[str, Any]]) -> List[Any]:
         _, kind = microphone(r)
         if kind in ("jabra", "not_jabra", "no_sound"):
             counts[kind] += 1
+        # 1 Dec 2026: lost its sound part-way, 10 s or more (sound_map.py).
+        if r.get("sound_worst") in ("cut", "to_end"):
+            counts["sound_cut"] += 1
+            lost_s += int(r.get("sound_lost") or 0)
         _, column = ended(r)
         if column is None:
             counts["normal"] += 1
@@ -452,7 +465,8 @@ def _summary_row(recs: List[Dict[str, Any]]) -> List[Any]:
     return ([len(kept), len(recs), counts["pc"], counts["server"],
              counts["archived"], counts["cloud"], counts["confirmed"], counts["api2"],
              counts["api2_missing"], counts["api3"], counts["api3_missing"], counts["jabra"],
-             counts["not_jabra"], counts["no_sound"], counts["normal"]]
+             counts["not_jabra"], counts["no_sound"], counts["sound_cut"],
+             round(lost_s / 60, 1), counts["normal"]]
             + [early[key] for key, _ in EARLY_COLUMNS]
             + [counts["refused"], counts["files_paused"], counts["pauses"],
                round(paused_s / 60, 1), counts["alerts"]])
@@ -464,7 +478,7 @@ def _summary_sheet(ws, st, data, info) -> None:
     for r in data["recordings"]:
         by_doctor.setdefault(r["doctor_id"] or "unknown", []).append(r)
     warn = {"Still on doctor's PC": "amber", "API 2 missing": "red", "API 3 missing": "red",
-            "Not Jabra": "amber", "No sound": "red"}
+            "Not Jabra": "amber", "No sound": "red", "Sound cut": "red"}
     names = [name for name, _ in SUMMARY_COLUMNS]
     for doctor in sorted(by_doctor):
         values = [doctor] + _summary_row(by_doctor[doctor])
