@@ -582,11 +582,16 @@ async def test_the_shift_summary_carries_one_sound_cut_line_and_no_message(dbs, 
                                             app_version="3.9.13", protocol_version=2)
     device = await dbs.repo.device_by_token(enrolled["device_token"])
     now = datetime.now(timezone.utc)
-    day = now.astimezone(collectors.zone()).date()
+    # Both recordings on one clinic day, whatever the hour the tests run: in the
+    # first hour after midnight "40 and 50 minutes ago" were yesterday, and the
+    # report asked for today found none (2 Dec 2026, 00:23).
+    since_midnight = now.astimezone(collectors.zone())
+    shift = 0 if since_midnight.hour >= 1 else since_midnight.hour * 60 + since_midnight.minute + 60
+    day = (now - timedelta(minutes=shift + 45)).astimezone(collectors.zone()).date()
     async with dbs.rec.acquire() as conn:
         for minutes, t in ((50, track(("s", 60), ("z", 120))), (40, track(("s", 60), ("z", 20),
                                                                           ("s", 60)))):
-            sid = await a_session(dbs.repo, device, opened_ago=timedelta(minutes=minutes))
+            sid = await a_session(dbs.repo, device, opened_ago=timedelta(minutes=shift + minutes))
             await conn.execute("UPDATE sessions SET hospital_id = $2 WHERE session_id = $1",
                                sid, hid)
             await _pieces(conn, sid, [300.0, 0.0])

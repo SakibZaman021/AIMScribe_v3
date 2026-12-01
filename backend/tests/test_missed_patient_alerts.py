@@ -14,7 +14,7 @@ import hashlib
 import os
 import sys
 import uuid
-from datetime import timedelta
+from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
 
 import pytest
@@ -45,13 +45,21 @@ async def _clinic_and_pc(repo, name="PC-X"):
     return hid, await repo.device_by_token(enrolled["device_token"])
 
 
-async def _patient(conn, hid, minutes_ago, claimed=None):
+async def _patient(conn, hid, minutes_ago, claimed=None, now=None):
+    """A patient CMED sent `minutes_ago` before `now` (the database's clock unless given)."""
     await conn.execute("""
         INSERT INTO confirmation_notices (cmed_hospital_id, hospital_id, patient_id, doctor_id,
                                           start_time, visit_date, claimed_by_jti, received_at)
         VALUES ($1, $1, $2, 'D1', '10:00', CURRENT_DATE, $3,
-                now() - make_interval(mins => $4))
-    """, hid, uuid.uuid4().hex[:10], claimed, minutes_ago)
+                coalesce($5::timestamptz, now()) - make_interval(mins => $4))
+    """, hid, uuid.uuid4().hex[:10], claimed, minutes_ago, now)
+
+
+def _clinic_noon():
+    """Noon today at the clinics (Dhaka): "the clinic's patients today" must not depend on
+    the hour the tests run - at 00:20 a patient 30 minutes old was seen yesterday."""
+    local = datetime.now(collectors.zone())
+    return datetime.combine(local.date(), dtime(12, 0), tzinfo=collectors.zone())
 
 
 def _catch(monkeypatch):
@@ -67,21 +75,22 @@ def _catch(monkeypatch):
 
 async def test_a_pc_not_on_while_its_clinic_sees_patients_is_told_once_a_day(dbs, monkeypatch):
     told = _catch(monkeypatch)
+    noon = _clinic_noon()
     hid, off = await _clinic_and_pc(dbs.repo, "GP-Female")
     _, other = await _clinic_and_pc(dbs.repo, "elsewhere")
     async with dbs.rec.acquire() as conn:
-        await conn.execute("UPDATE devices SET last_seen_at = now() - interval '1 day', "
-                           "approval = 'approved' WHERE device_id = $1", off["device_id"])
-        await _patient(conn, hid, minutes_ago=30)
-        await collectors.Notifier().pcs_not_on(conn)
+        await conn.execute("UPDATE devices SET last_seen_at = $2::timestamptz - interval '1 day', "
+                           "approval = 'approved' WHERE device_id = $1", off["device_id"], noon)
+        await _patient(conn, hid, minutes_ago=30, now=noon)
+        await collectors.Notifier().pcs_not_on(conn, now=noon)
         mine = [t for t in told if t["hospital_id"] == hid]
         assert [t["event"] for t in mine] == ["pc_not_on"]
         assert "GP-Female" in mine[0]["subject"] and mine[0]["urgent"]
         # Heard from today: nothing.
         told.clear()
-        await conn.execute("UPDATE devices SET last_seen_at = now() WHERE device_id = $1",
-                           off["device_id"])
-        await collectors.Notifier().pcs_not_on(conn)
+        await conn.execute("UPDATE devices SET last_seen_at = $2 WHERE device_id = $1",
+                           off["device_id"], noon - timedelta(hours=1))
+        await collectors.Notifier().pcs_not_on(conn, now=noon)
         assert not [t for t in told if t["hospital_id"] == hid]
     # A clinic with no patient today is not "open": its PCs are not told.
     assert not [t for t in told if t.get("device_id") == other["device_id"]]
@@ -89,12 +98,28 @@ async def test_a_pc_not_on_while_its_clinic_sees_patients_is_told_once_a_day(dbs
 
 async def test_a_first_patient_just_now_waits_for_the_pc(dbs, monkeypatch):
     told = _catch(monkeypatch)
+    noon = _clinic_noon()
     hid, off = await _clinic_and_pc(dbs.repo)
     async with dbs.rec.acquire() as conn:
-        await conn.execute("UPDATE devices SET last_seen_at = now() - interval '1 day' "
-                           "WHERE device_id = $1", off["device_id"])
-        await _patient(conn, hid, minutes_ago=5)
-        await collectors.Notifier().pcs_not_on(conn)
+        await conn.execute("UPDATE devices SET last_seen_at = $2::timestamptz - interval '1 day' "
+                           "WHERE device_id = $1", off["device_id"], noon)
+        await _patient(conn, hid, minutes_ago=5, now=noon)
+        await collectors.Notifier().pcs_not_on(conn, now=noon)
+    assert not [t for t in told if t["hospital_id"] == hid]
+
+
+async def test_just_after_midnight_yesterdays_patients_do_not_open_today(dbs, monkeypatch):
+    """At 00:20 the patient seen at 23:50 belongs to yesterday: no clinic is "seeing
+    patients today" yet, so no PC is told it is not on. (This is what made the
+    test above fail when it ran in the first half hour after midnight.)"""
+    told = _catch(monkeypatch)
+    after_midnight = _clinic_noon().replace(hour=0, minute=20)
+    hid, off = await _clinic_and_pc(dbs.repo)
+    async with dbs.rec.acquire() as conn:
+        await conn.execute("UPDATE devices SET last_seen_at = $2::timestamptz - interval '1 day' "
+                           "WHERE device_id = $1", off["device_id"], after_midnight)
+        await _patient(conn, hid, minutes_ago=30, now=after_midnight)
+        await collectors.Notifier().pcs_not_on(conn, now=after_midnight)
     assert not [t for t in told if t["hospital_id"] == hid]
 
 

@@ -1753,7 +1753,7 @@ class Notifier:
                          not_before=row["last_seen_at"])
 
     # -- 25 Nov 2026: a clinic PC that never came on while its clinic sees patients
-    async def pcs_not_on(self, conn) -> None:
+    async def pcs_not_on(self, conn, now: Optional[datetime] = None) -> None:
         """
         24 Nov: GP-Female was off from 08:00 to 20:50 while CMED sent the clinic
         171 patients; 88 went unrecorded and nobody was told, because "PC not
@@ -1762,8 +1762,11 @@ class Notifier:
         (heard from in the last PC_IN_USE_DAYS) but not heard from today are
         told in one alert per clinic, once a day. A PC retired without being
         revoked, or one that never reported, is not "off today".
+
+        `now` is the clock (the present moment unless a test fixes it): "today"
+        and "PC_ON_GRACE old" are both measured from it, never from two clocks.
         """
-        local = datetime.now(zone())
+        local = (now or datetime.now(timezone.utc)).astimezone(zone())
         midnight = datetime.combine(local.date(), dtime(0, 0), tzinfo=zone())
         rows = await conn.fetch("""
             SELECT d.hospital_id,
@@ -1781,8 +1784,8 @@ class Notifier:
              GROUP BY d.hospital_id
             HAVING (SELECT min(n.received_at) FROM confirmation_notices n
                      WHERE n.hospital_id = d.hospital_id AND n.received_at >= $1)
-                   < now() - $2::interval
-        """, midnight, PC_ON_GRACE, PC_IN_USE_DAYS)
+                   < $4::timestamptz - $2::interval
+        """, midnight, PC_ON_GRACE, PC_IN_USE_DAYS, local)
         for r in rows:
             pcs = list(r["pcs"])
             lines = "\n".join(
