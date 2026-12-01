@@ -521,6 +521,31 @@ async def _to_watchers(conn, hospitals: List[str], *, since: Optional[datetime] 
 
 # ============================================================ problems that last
 
+async def _sound_back(conn, first: Dict[str, Any]) -> Optional[datetime]:
+    """
+    For a card raised by the recorder's "no sound" alert (silent_session):
+    when a piece of the same recording, captured after the alert, had sound
+    (the recorder's line, RMS 4). None otherwise.
+    """
+    key = first.get("event_key") or ""
+    if not key.startswith("alert:") or not first.get("session_id"):
+        return None
+    try:
+        alert_id = int(key.split(":", 1)[1])
+    except ValueError:
+        return None
+    alert = await conn.fetchrow("SELECT alert_type, raised_at FROM integrity_alerts "
+                                "WHERE id = $1", alert_id)
+    if alert is None or alert["alert_type"] != "silent_session":
+        return None
+    since = first.get("happened_at") or alert["raised_at"]
+    return await conn.fetchval("""
+        SELECT captured_start_at FROM segments
+         WHERE session_id = $1 AND rms_mean >= 4 AND captured_start_at > $2
+         ORDER BY seq_no LIMIT 1
+    """, first["session_id"], since)
+
+
 async def _still_wrong(conn, family: str, first: Dict[str, Any],
                        now: datetime) -> Tuple[str, str]:
     """
@@ -540,6 +565,14 @@ async def _still_wrong(conn, family: str, first: Dict[str, Any],
                 return "fixed", f"the PC reported again at {hhmm(seen)}"
             return "still", ("the PC has not reported since "
                           + (hhmm(seen) if seen else "it was set up"))
+        if family == "recording":
+            # 1 Dec 2026 (sound map): "no sound" mid-recording - the doctor
+            # muted the Jabra, or Windows took the microphone - is fixed the
+            # moment a piece of the same recording has sound again. The card
+            # turns green; nothing new is sent, and no reminder follows.
+            back = await _sound_back(conn, first)
+            if back is not None:
+                return "fixed", f"the sound came back at {hhmm(back)}, in the same recording"
         if seen is None or seen < now - OFF_AFTER:
             return "ended", ("the PC was switched off or went offline at "
                            + (hhmm(seen) if seen else "an unknown time"))
@@ -1259,7 +1292,11 @@ async def hospital_report(conn, hospital_id: str, day: date, shift: str = "day")
                (SELECT count(*) FROM integrity_alerts a WHERE a.session_id = s.session_id
                   AND a.alert_type = 'microphone_switched') AS switches,
                EXISTS (SELECT 1 FROM integrity_alerts a WHERE a.session_id = s.session_id
-                         AND a.alert_type = 'silent_session') AS no_sound
+                         AND a.alert_type = 'silent_session')
+               -- 1 Dec 2026: "no sound at all" only when no piece had sound; a
+               -- recording that lost its sound part-way is a sound cut (below).
+               AND NOT EXISTS (SELECT 1 FROM segments g WHERE g.session_id = s.session_id
+                                 AND g.rms_mean >= 4) AS no_sound
           FROM sessions s
          WHERE s.hospital_id = $1 AND s.opened_at >= $2 AND s.opened_at < $3
          ORDER BY s.opened_at
@@ -1368,6 +1405,18 @@ async def hospital_report(conn, hospital_id: str, day: date, shift: str = "day")
             red.append(f"{len(no_sound)} recording(s) with no sound")
             todo.append(f"{len(no_sound)} recording(s) had no sound at all: check the "
                         "microphone is not muted on that PC.")
+        # 1 Dec 2026: the sound map - recordings that lost their sound part-way
+        # (10 s or more), in this message; never a message of their own.
+        import sound_map
+        cuts = await sound_map.lost_by_doctor(conn, hospital_id, start, end)
+        cut_line = sound_map.summary_line(cuts)
+        if cut_line:
+            body.append(cut_line)
+            top = cuts[0]
+            if int(top["recordings"]) >= 3:
+                todo.append(f"{top['pc'] or top['doctor_id']}: {int(top['recordings'])} recordings "
+                            "lost their sound part-way - check the Jabra's mute key and the "
+                            "Windows microphone setting.")
 
     # ---------------------------------------------------------- what will be kept
     if n:
