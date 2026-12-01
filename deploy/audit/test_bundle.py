@@ -210,7 +210,7 @@ class Box:
 
 
 @needs_bash
-def test_on_the_real_server_releases_install_only_while_clinics_are_closed(tmp_path):
+def test_releases_install_only_while_clinics_are_closed(tmp_path):
     box = Box(tmp_path)
     times = {"2100": "IN", "2030": "IN", "0000": "IN", "0659": "IN",
              "0700": "OUT", "1200": "OUT", "2029": "OUT"}
@@ -220,9 +220,10 @@ def test_on_the_real_server_releases_install_only_while_clinics_are_closed(tmp_p
 
 
 @needs_bash
-def test_on_beta_releases_install_at_any_time_and_the_window_can_be_set(tmp_path):
+def test_beta_waits_for_the_night_too_and_the_window_can_be_set(tmp_path):
+    """Beta shares this machine with the clinics' server: a release at 14:00 waits."""
     beta = Box(tmp_path, server="https://aimscribe.iriic.uiu.ac.bd:9443")
-    assert beta.run("window; in_window 1200 && echo IN") == "any\nIN"
+    assert beta.run("window; in_window 1400 || echo OUT") == "2030-0700\nOUT"
     (tmp_path / "set").mkdir()
     custom = Box(tmp_path / "set", window="0100-0500")
     assert custom.run("in_window 0200 && echo IN; in_window 0600 || echo OUT") == "IN\nOUT"

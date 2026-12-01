@@ -25,7 +25,7 @@ enforces this every 2 minutes:
 |---|---|
 | A release is installed only while AIMScribe is healthy | the real API answers `127.0.0.1:6001/health/ready` |
 | ... and only with room to spare | at least 1500 MB of memory free and 15 GB free on the disk Docker uses |
-| On the real server, only while clinics are closed | 20:30 to 07:00 Dhaka (`RELEASE_WINDOW` in `release.conf`; beta: any time) |
+| Only while clinics are closed, beta included | 20:30 to 07:00 Dhaka. This machine runs the clinics' server, so a release published at 14:00 waits for the evening while the running version carries on. (`RELEASE_WINDOW=any` in `release.conf` only on a droplet of its own.) |
 | After a switch, AIMScribe must stay healthy | three checks over 30 seconds, or the release is rolled back |
 | The guard | AIMScribe unhealthy, or memory below 500 MB, twice in a row (4 minutes): Dibya's containers **and** agent are switched off, so jobs wait on the server. Back on after 3 good runs in a row (6 minutes). |
 | A refused release leaves nothing behind | its images are deleted at once |

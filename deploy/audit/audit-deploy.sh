@@ -20,8 +20,9 @@
 # AIMScribe comes first, always (2 Dec 2026):
 #   - a release is installed only while AIMScribe is healthy, with
 #     MIN_MEM_MB of memory and MIN_FREE_GB on the disk Docker uses free;
-#   - on the real server, only inside RELEASE_WINDOW (20:30-07:00 Dhaka,
-#     when clinics are closed); on beta at any time;
+#   - only inside RELEASE_WINDOW (20:30-07:00 Dhaka, when clinics are closed),
+#     beta included: this machine runs the clinics' server whatever the agent
+#     talks to (a release published at 14:00 waits; the running one carries on);
 #   - after a switch AIMScribe must stay healthy, or the release is rolled back;
 #   - every run, the guard: AIMScribe unhealthy, or memory below GUARD_MEM_MB,
 #     GUARD_FAILS times in a row -> Dibya's containers and agent are switched
@@ -47,7 +48,7 @@ MIN_FREE_GB=${MIN_FREE_GB:-15}       # on the disk Docker keeps images on
 GUARD_MEM_MB=${GUARD_MEM_MB:-500}    # below this, Dibya's section is switched off
 GUARD_FAILS=${GUARD_FAILS:-2}        # bad runs in a row before switching off (4 min)
 GUARD_OK=${GUARD_OK:-3}              # good runs in a row before switching back on (6 min)
-RELEASE_WINDOW=${RELEASE_WINDOW:-}   # HHMM-HHMM Dhaka, or "any"; empty: by server
+RELEASE_WINDOW=${RELEASE_WINDOW:-}   # HHMM-HHMM Dhaka, or "any"; empty: 2030-0700
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 compose() { docker compose -p audit -f "$COMPOSE" --env-file "$1" "${@:2}"; }
@@ -56,12 +57,11 @@ compose() { docker compose -p audit -f "$COMPOSE" --env-file "$1" "${@:2}"; }
 
 server_url() { sed -n 's/^AIMS_SERVER=//p' "$AGENT_ENV" 2>/dev/null || true; }
 
-window() {   # the release window in force: RELEASE_WINDOW, or by server
-    if [ -n "$RELEASE_WINDOW" ]; then echo "$RELEASE_WINDOW"; return; fi
-    case "$(server_url)" in
-        *:9443*) echo any ;;          # beta: any time
-        *) echo 2030-0700 ;;          # the real server: clinics closed
-    esac
+window() {   # the release window in force: RELEASE_WINDOW, or while clinics are closed
+    # Not by server: beta and the real server share this machine with the clinics,
+    # so a release installs at night even when the agent talks to beta. "any" is
+    # only for a compartment moved to a droplet of its own (release.conf).
+    echo "${RELEASE_WINDOW:-2030-0700}"
 }
 
 in_window() {   # in_window [HHMM]: 0 when a release may be installed at that time
