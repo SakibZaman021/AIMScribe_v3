@@ -320,6 +320,10 @@ app.include_router(pipeline.router)
 # collectors of the hospitals they look after (team.py).
 import team  # noqa: E402
 app.include_router(team.router)
+
+# The beta Overview's charts (2 Dec 2026): answers on the beta server only.
+import insights  # noqa: E402
+app.include_router(insights.router)
 # The sound map (1 Dec 2026): where a recording lost its sound, second by
 # second - measured by the archive worker, shown on the dashboard (057).
 import sound_map  # noqa: E402
