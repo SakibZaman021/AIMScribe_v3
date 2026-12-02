@@ -387,3 +387,134 @@ def test_check_model_runs_the_sample_through_the_model(tmp_path, capsys):
         assert "NOT ACCEPTED" in capsys.readouterr().out
     finally:
         api.http.shutdown()
+
+
+# ---- the locked local copy (2 Dec 2026, the owner's request) ----
+
+KEEP_AS = {"folder": "AMADER_SUSASTHO/DR4290371/2026-11-22/P4326468_DR4290371_VIS-T-40298",
+           "name": "P4326468_DR4290371_AMADER_SUSASTHO_VIS-T-40298_134904_135102_20261122.v1"}
+
+
+def _short(tmp_path):
+    """Windows keeps paths under 260 characters; the archive's folder names are long."""
+    if os.name != "nt":
+        return tmp_path
+    return Path(tempfile.mkdtemp(prefix="k"))
+
+
+def _kept_job(tmp_path, keep_as=KEEP_AS, min_free_gb=0.0):
+    tmp_path = _short(tmp_path)
+    private, public = pipeline_seal.new_box_key()
+    backup, backup_public = pipeline_seal.new_box_key()
+    job = {**a_job(), "keep_as": keep_as}
+    sealed = b"".join(pipeline_seal.seal([AUDIO], len(AUDIO), public, job["job_id"]))
+    server = FakeServer(sealed)
+    work, kept = tmp_path / "work", tmp_path / "kept"
+    work.mkdir()
+    keeper = agent.Keeper(kept, backup_public.hex(), min_free_gb=min_free_gb)
+    agent.Job(server, job, "lab", command(), work, private, keep=keeper).run()
+    return server, work, kept, backup, job
+
+
+def _open(path, key, label):
+    with open(path, "rb") as handle:
+        size, chunks = pipeline_seal.open_sealed(handle.read, key, label)
+        return b"".join(chunks)
+
+
+def test_a_lab_job_keeps_a_locked_copy_in_the_archive_folders(tmp_path):
+    server, work, kept, backup, job = _kept_job(tmp_path)
+    assert [c[1].rsplit("/", 1)[-1] for c in server.calls if "/results/" in c[1]] == \
+        ["transcript", "ner"]
+    assert list(work.iterdir()) == []                      # working files still deleted
+    folder = kept.joinpath(*KEEP_AS["folder"].split("/"))
+    names = sorted(p.name for p in folder.iterdir())
+    base = KEEP_AS["name"]
+    assert names == sorted([f"{base}.wav.locked", f"{base}.transcript.json.locked",
+                            f"{base}.ner.json.locked"])
+    wav = folder / f"{base}.wav.locked"
+    assert AUDIO not in wav.read_bytes()                   # locked, not a plain copy
+    assert _open(wav, backup, agent.keep_label(job["job_id"], "wav")) == AUDIO
+    ner = json.loads(_open(folder / f"{base}.ner.json.locked", backup,
+                           agent.keep_label(job["job_id"], "ner.json")))
+    assert ner["entities"][0]["type"] == "symptom"
+    assert agent.check_kept(kept) == []
+
+
+def test_the_machine_s_own_key_cannot_open_a_kept_file(tmp_path):
+    tmp_path = _short(tmp_path)
+    private, public = pipeline_seal.new_box_key()
+    backup, backup_public = pipeline_seal.new_box_key()
+    job = {**a_job(), "keep_as": KEEP_AS}
+    server = FakeServer(b"".join(pipeline_seal.seal([AUDIO], len(AUDIO), public,
+                                                    job["job_id"])))
+    (tmp_path / "work").mkdir()
+    keeper = agent.Keeper(tmp_path / "kept", backup_public.hex(), min_free_gb=0)
+    agent.Job(server, job, "lab", command(), tmp_path / "work", private, keep=keeper).run()
+    wav = next((tmp_path / "kept").rglob("*.wav.locked"))
+    with pytest.raises(pipeline_seal.SealError):
+        _open(wav, private, agent.keep_label(job["job_id"], "wav"))
+
+
+def test_unsafe_folder_names_keep_nothing_and_the_job_still_runs(tmp_path):
+    for bad in ({"folder": "../../etc", "name": "x.v1"}, {"folder": "A/B", "name": ".."},
+                {"folder": "/abs/path", "name": "x/y"}, None):
+        root = tmp_path / str(abs(hash(str(bad))))
+        root.mkdir()
+        server, work, kept, _, _ = _kept_job(root, keep_as=bad)
+        assert any(c[1].endswith("/results/ner") for c in server.calls)
+        assert [p.name for p in kept.rglob("*") if p.is_file()] == []
+
+
+def test_below_the_free_space_floor_nothing_is_kept_but_the_job_runs(tmp_path):
+    server, work, kept, _, _ = _kept_job(tmp_path, min_free_gb=10 ** 9)
+    assert any(c[1].endswith("/results/ner") for c in server.calls)
+    assert list(kept.rglob("*.locked")) == []
+
+
+def test_a_kept_file_is_never_replaced(tmp_path):
+    server, work, kept, backup, job = _kept_job(tmp_path)
+    wav = next(kept.rglob("*.wav.locked"))
+    before = wav.read_bytes()
+    keeper = agent.Keeper(kept, pipeline_seal._raw(backup.public_key()).hex(), min_free_gb=0)
+    base = keeper.place(KEEP_AS)
+    keeper.keep(base, "wav", [b"other"], 5, "0" * 64, job["job_id"])
+    assert wav.read_bytes() == before
+
+
+def test_check_kept_finds_a_missing_or_changed_file(tmp_path):
+    _, _, kept, _, _ = _kept_job(tmp_path)
+    next(kept.rglob("*.ner.json.locked")).unlink()
+    wav = next(kept.rglob("*.wav.locked"))
+    wav.write_bytes(wav.read_bytes()[:-1])
+    problems = agent.check_kept(kept)
+    assert any(p.startswith("missing:") and p.endswith(".ner.json.locked") for p in problems)
+    assert any(p.startswith("changed size:") and p.endswith(".wav.locked") for p in problems)
+
+
+def test_backup_keygen_and_open_kept_with_the_password(tmp_path, monkeypatch, capsys):
+    tmp_path = _short(tmp_path)
+    monkeypatch.setenv(agent.KEEP_PASSPHRASE_ENV, "a long backup password")
+    key_file = tmp_path / "usb" / "backup.key"
+    agent.backup_keygen(key_file)
+    shown = capsys.readouterr().out
+    public = shown.split("backup_pubkey:")[1].split()[0]
+    assert b"ENCRYPTED" in key_file.read_bytes()
+    with pytest.raises(SystemExit):
+        agent.backup_keygen(key_file)                      # never overwritten
+    keeper = agent.Keeper(tmp_path / "kept", public, min_free_gb=0)
+    path = keeper.keep(keeper.place(KEEP_AS), "wav", [AUDIO], len(AUDIO),
+                       hashlib.sha256(AUDIO).hexdigest(), "lab_" + "a" * 32)
+    agent.open_kept(key_file, tmp_path / "opened", [str(path)])
+    opened = tmp_path / "opened" / path.name[:-len(".locked")]
+    assert opened.read_bytes() == AUDIO
+    monkeypatch.setenv(agent.KEEP_PASSPHRASE_ENV, "the wrong password")
+    with pytest.raises(SystemExit):
+        agent.open_kept(key_file, tmp_path / "again", [str(path)])
+
+
+def test_keep_dir_and_keep_key_go_together_and_only_for_a_lab(tmp_path):
+    base = ["run", "--server", "https://x", "--machine", "m", "--keys", str(tmp_path),
+            "--command", "true", "--work", str(tmp_path / "w")]
+    with pytest.raises(SystemExit):
+        agent.main(base + ["--role", "lab", "--keep-dir", str(tmp_path / "k")])

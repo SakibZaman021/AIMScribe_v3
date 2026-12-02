@@ -603,3 +603,55 @@ async def test_an_unknown_machine_learns_the_address_it_calls_from(world):
     assert answer.status_code == 401
     assert "this request came from 127.0.0.1" in answer.json()["detail"]
     assert agent.address_from_refusal(answer.text) == "127.0.0.1"
+
+
+async def test_a_lab_job_says_where_its_local_copy_is_kept(world):
+    """2 Dec 2026: the lab agent keeps a locked copy in the archive's own folder layout."""
+    lab = await world.enrol("lab")
+    _, _, job = await _claimed(world, lab)
+    async with world.dbs.rec.acquire() as conn:
+        key = await conn.fetchval("SELECT copy_object_key FROM pipeline_jobs WHERE job_id = $1",
+                                  job["job_id"])
+    folder, _, name = key.rpartition("/")
+    assert job["keep_as"] == {"folder": folder,
+                              "name": name[:-len(".wav.enc")]}
+    assert job["keep_as"]["name"].endswith(".v1")
+
+
+async def test_a_full_keep_folder_tells_the_owner_once(world):
+    lab = await world.enrol("lab")
+    async with world.dbs.rec.acquire() as conn:
+        await conn.execute("DELETE FROM integrity_alerts WHERE alert_type = 'pipeline_keep_full'")
+    for _ in range(2):
+        answer = await lab.call("POST", "/claim", {"max": 1, "wait": 0, "keeping": "full"})
+        assert answer.status_code == 200, answer.text
+    assert (await lab.call("POST", "/claim", {"max": 1, "wait": 0, "keeping": "ok"})
+            ).status_code == 200
+    full = await _alerts(world, "pipeline_keep_full")
+    assert len(full) == 1 and full[0]["severity"] == "warning"
+    assert (await lab.call("POST", "/claim", {"max": 1, "wait": 0, "keeping": "nonsense"})
+            ).status_code == 422
+
+
+async def test_no_compare_job_waits_while_no_metrics_machine_is_enrolled(world):
+    """2 Dec 2026: on the real server the lab runs before the audit service exists."""
+    async with world.dbs.rec.acquire() as conn:
+        await conn.execute("UPDATE pipeline_machines SET revoked_at = now(), revoked_by = 't' "
+                           "WHERE role = 'metrics' AND revoked_at IS NULL")
+    lab = await world.enrol("lab")
+    _, _, job = await _claimed(world, lab)
+    for kind, data in (("transcript", TRANSCRIPT), ("ner", NER)):
+        ok = await lab.call("POST", f"/jobs/{job['job_id']}/results/{kind}", _result(job, data))
+        assert ok.status_code == 200, ok.text
+    await pipeline.sweep(force=True)
+    async with world.dbs.rec.acquire() as conn:
+        lab_run = await conn.fetchval("SELECT copy_object_key FROM pipeline_jobs WHERE job_id = $1",
+                                      job["job_id"])
+        waiting = await conn.fetchval("SELECT count(*) FROM pipeline_jobs WHERE kind = 'compare' "
+                                      "AND copy_object_key = $1", lab_run)
+    assert waiting == 0
+    await world.enrol("metrics")
+    await pipeline.sweep(force=True)
+    async with world.dbs.rec.acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM pipeline_jobs WHERE kind = 'compare' "
+                                   "AND copy_object_key = $1", lab_run) == 1

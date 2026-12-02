@@ -5,6 +5,10 @@
 #   sudo mkdir -p /etc/credstore.encrypted
 #   sudo systemd-creds encrypt --name=agent-passphrase - /etc/credstore.encrypted/agent-passphrase
 #   (type the passphrase you gave `agent.py keygen`, then Ctrl+D)
+# The locked local copy (README 2b): make the backup key OFF this machine with
+#   python agent.py backup-keygen --out /media/usb/aimscribe-backup.key
+# put the backup_pubkey it prints below, and make the folder:
+#   sudo install -d -o aimscribe -m 700 /srv/aimscribe-kept
 # Then:
 #   sudo systemctl daemon-reload && sudo systemctl enable --now aimscribe-agent
 [Unit]
@@ -21,13 +25,14 @@ ExecStart=/usr/bin/python3 /opt/aimscribe-agent/agent.py run \
     --machine REPLACE_WITH_MACHINE_ID \
     --keys /etc/aimscribe-agent --role lab \
     --model-url http://127.0.0.1:8000 --parallel 2 \
-    --work /var/lib/aimscribe-agent
+    --work /var/lib/aimscribe-agent \
+    --keep-dir /srv/aimscribe-kept --keep-key REPLACE_WITH_BACKUP_PUBKEY
 Restart=always
 RestartSec=10
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=/etc/aimscribe-agent /var/lib/aimscribe-agent
+ReadWritePaths=/etc/aimscribe-agent /var/lib/aimscribe-agent /srv/aimscribe-kept
 
 [Install]
 WantedBy=multi-user.target

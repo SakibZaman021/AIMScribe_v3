@@ -31,7 +31,12 @@ What it does for every job:
   * keeps the job's lease while the command runs;
   * posts each result with the ticket and the audio hash it computed;
   * deletes the audio and every working file when the job ends, whatever
-    happens; reports a failure so the server retries it later.
+    happens; reports a failure so the server retries it later;
+  * with --keep-dir and --keep-key (2 Dec 2026, the owner's request), first
+    keeps a copy of the recording, then of its transcript and NER, in the
+    archive's own folders (<clinic>/<doctor>/<date>/<visit>/<file name>), each
+    file locked to a backup key whose private half is NOT on this machine.
+    This machine can write those files but never read them back.
 
     python agent.py keygen --keys /etc/aimscribe-agent      (asks for a passphrase)
     python agent.py whoami --server ...           (the address to enrol the machine with)
@@ -39,9 +44,15 @@ What it does for every job:
     python agent.py serve --server ... --machine <id> --keys ... --listen 172.31.20.1:7070
                                   (the audit dashboard's metrics feed: it holds no key)
     python agent.py rotate --server ... --machine <id> --keys /etc/aimscribe-agent
-    python agent.py run --server https://aimscribe.iriic.uiu.ac.bd \\
+    python agent.py run --server https://aimscribe.iriic.uiu.ac.bd:9443 \\
         --machine <id from enrolment> --keys /etc/aimscribe-agent --role lab \\
-        --command "python /opt/rahat/run.py" --parallel 2
+        --command "python /opt/rahat/run.py" --parallel 2 \\
+        [--keep-dir /srv/aimscribe-kept --keep-key <backup_pubkey>]
+
+    The locked local copy (optional):
+    python agent.py backup-keygen --out /media/usb/aimscribe-backup.key   (asks a password)
+    python agent.py check-kept --keep-dir /srv/aimscribe-kept   (is every kept file there?)
+    python agent.py open-kept --key /media/usb/aimscribe-backup.key --out <dir> <file.locked>...
 
 The private keys are stored encrypted with a passphrase. The passphrase
 comes from the systemd credential "agent-passphrase" (LoadCredentialEncrypted,
@@ -74,7 +85,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, Optional
 from urllib.parse import urlsplit
 import ipaddress
 
@@ -372,9 +383,12 @@ def _loopback(host: str) -> bool:
 
 class Job:
     def __init__(self, server: Server, job: Dict[str, Any], role: str, command,
-                 work: Path, box: Optional[X25519PrivateKey]) -> None:
+                 work: Path, box: Optional[X25519PrivateKey],
+                 keep: Optional["Keeper"] = None) -> None:
         # `command`: a command line (str), or a ModelService for --model-url.
         self.server, self.job, self.role, self.command, self.box = server, job, role, command, box
+        self.keep = keep if role == "lab" else None
+        self.keep_base = self.keep.place(job.get("keep_as")) if self.keep else None
         self.id, self.ticket = job["job_id"], job["ticket"]
         self.dir = Path(tempfile.mkdtemp(prefix=f"{self.id}_", dir=work))
         self.done = threading.Event()
@@ -444,19 +458,47 @@ class Job:
             response.close()
         if digest.hexdigest() != self.job["audio_sha256"]:
             raise RuntimeError("the audio is not the archived recording (hash mismatch)")
+        self._keep("wav", path=wav, sha256=digest.hexdigest())   # before anything can fail
         if isinstance(self.command, ModelService):
             service = self.command
             model = service.model()
             transcript = service.transcribe(wav)
             wav.unlink()
             self._post("transcript", transcript, model, audio_sha256=digest.hexdigest())
-            self._post("ner", service.ner(transcript), model, audio_sha256=digest.hexdigest())
+            self._keep("transcript.json", data=transcript)
+            ner = service.ner(transcript)
+            self._post("ner", ner, model, audio_sha256=digest.hexdigest())
+            self._keep("ner.json", data=ner)
             return
         ran = self._run_command("--audio", str(wav))
         wav.unlink()                                       # not needed past this point
         for kind in ("transcript", "ner"):
             data = json.loads((ran["out"] / f"{kind}.json").read_text(encoding="utf-8"))
             self._post(kind, data, ran["model"], audio_sha256=digest.hexdigest())
+            self._keep(f"{kind}.json", data=data)
+
+    def _keep(self, kind: str, *, path: Optional[Path] = None, data: Any = None,
+              sha256: Optional[str] = None) -> None:
+        """The locked local copy of one file. Never fails the job: it is a backup."""
+        if self.keep is None or self.keep_base is None:
+            return
+        try:
+            if not self.keep.room():
+                return
+            if path is not None:
+                size = path.stat().st_size
+
+                def body():
+                    with open(path, "rb") as handle:
+                        for block in iter(lambda: handle.read(1 << 20), b""):
+                            yield block
+                chunks, digest = body(), sha256
+            else:
+                raw = json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
+                size, chunks, digest = len(raw), [raw], hashlib.sha256(raw).hexdigest()
+            self.keep.keep(self.keep_base, kind, chunks, size, digest, self.id)
+        except Exception as exc:
+            log.error("Job %s: the local copy (%s) was not kept: %s", self.id, kind, exc)
 
     def _metrics(self) -> None:
         inputs = self.server.call("GET", f"/jobs/{self.id}/inputs",
@@ -470,6 +512,217 @@ class Job:
         ran = self._run_command("--inputs", str(path))
         data = json.loads((ran["out"] / "metrics.json").read_text(encoding="utf-8"))
         self._post("metrics", data, ran["model"])
+
+
+# ---------------------------------------------------------------- the locked local copy
+
+KEEP_SUFFIX = ".locked"
+KEEP_PASSPHRASE_ENV = "AIMS_KEEP_PASSPHRASE"
+KEEP_LIST = "kept.csv"
+_SAFE_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
+
+
+class Keeper:
+    """
+    2 Dec 2026, the owner's request: besides deleting its working files, the
+    agent keeps a copy of every recording and of its results here, in the
+    archive's own folders:
+
+        <keep-dir>/<clinic>/<doctor>/<date>/<visit>/<file name>.v1.wav.locked
+                                                   <file name>.v1.transcript.json.locked
+                                                   <file name>.v1.ner.json.locked
+        <keep-dir>/kept.csv     what should be there (checked by `check-kept`)
+
+    Each file is sealed to a backup key made by `backup-keygen`, whose private
+    half is kept OFF this machine with its own password. The agent holds only
+    the public half: it can write the files, never read them, and neither can
+    anyone who controls this machine. A file is never replaced once kept.
+    """
+
+    def __init__(self, folder: Path, public_hex: str, min_free_gb: float = 50.0) -> None:
+        if not re.fullmatch(r"[0-9a-f]{64}", (public_hex or "").strip().lower()):
+            raise SystemExit("--keep-key must be the 64-character backup_pubkey that "
+                             "`backup-keygen` printed")
+        self.root = Path(folder).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.root, 0o700)
+        except OSError:
+            pass
+        self.public = bytes.fromhex(public_hex.strip().lower())
+        self.min_free = int(min_free_gb * 1e9)
+        self.lock = threading.Lock()
+        self.full = False
+
+    def state(self) -> str:
+        return "full" if self.full else "ok"
+
+    def room(self) -> bool:
+        """Enough free space to keep another file (the floor is --keep-min-free-gb)."""
+        free = shutil.disk_usage(self.root).free
+        was, self.full = self.full, free < self.min_free
+        if self.full and not was:
+            log.warning("The keep folder %s has %.1f GB free, below the floor of %.0f GB: "
+                        "no local copy is kept until space is freed (jobs still run; the "
+                        "AIMScribe owner is told)", self.root, free / 1e9, self.min_free / 1e9)
+        elif was and not self.full:
+            log.info("The keep folder has room again: local copies are kept")
+        return not self.full
+
+    def place(self, keep_as: Any) -> Optional[Path]:
+        """The job's file name under the keep folder, or None if the server sent none."""
+        if not isinstance(keep_as, dict):
+            log.warning("The server sent no keep_as for this job: no local copy is kept")
+            return None
+        parts = [p for p in str(keep_as.get("folder") or "").split("/") if p]
+        name = str(keep_as.get("name") or "")
+        if (not parts or not all(_SAFE_PART.match(p) for p in parts + [name])
+                or ".." in parts + [name]):
+            log.warning("The job's folder %r / %r is not a safe name: no local copy is kept",
+                        keep_as.get("folder"), name)
+            return None
+        target = self.root.joinpath(*parts, name)
+        if os.path.commonpath([str(self.root), str(target)]) != str(self.root):
+            return None
+        return target
+
+    def keep(self, base: Path, kind: str, chunks: Iterable[bytes], size: int,
+             plain_sha256: str, job_id: str) -> Path:
+        path = base.parent / f"{base.name}.{kind}{KEEP_SUFFIX}"
+        if path.exists():
+            log.info("%s is already kept; left as it is", path)
+            return path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.parent / f".part-{secrets.token_hex(6)}"      # short: path limits
+        try:
+            with open(part, "wb") as out:
+                for block in pipeline_seal.seal(chunks, size, self.public,
+                                                keep_label(job_id, kind)):
+                    out.write(block)
+                out.flush()
+                os.fsync(out.fileno())
+            try:
+                os.chmod(part, 0o600)
+            except OSError:
+                pass
+            os.replace(part, path)
+        finally:
+            if part.exists():
+                part.unlink()
+        relative = path.relative_to(self.root).as_posix()
+        with self.lock:
+            listing = self.root / KEEP_LIST
+            new = not listing.exists()
+            with open(listing, "a", encoding="utf-8") as handle:
+                if new:
+                    handle.write("kept_at,job_id,file,kind,plain_bytes,plain_sha256\n")
+                handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())},{job_id},"
+                             f"{relative},{kind},{size},{plain_sha256}\n")
+        log.info("Kept %s (locked)", relative)
+        return path
+
+
+def _nested(a: Path, b: Path) -> bool:
+    """Is one of the two folders inside the other (or the same)?"""
+    common = os.path.commonpath([str(a), str(b)])
+    return common in (str(a), str(b))
+
+
+def keep_label(job_id: str, kind: str) -> str:
+    """What a kept file is sealed for: its job and kind (a renamed file still opens)."""
+    return f"keep:{job_id}:{kind}"[:pipeline_seal.MAX_JOB_ID]
+
+
+def _keep_secret(twice: bool = False) -> bytes:
+    if os.getenv(KEEP_PASSPHRASE_ENV):
+        return os.environ[KEEP_PASSPHRASE_ENV].encode("utf-8")
+    if not sys.stdin.isatty():
+        sys.exit(f"The backup key's password is needed: type it at a terminal (or set "
+                 f"{KEEP_PASSPHRASE_ENV}).")
+    first = getpass.getpass("Password for the backup key: ")
+    if twice and getpass.getpass("Again: ") != first:
+        sys.exit("The two passwords differ.")
+    if twice and len(first) < 12:
+        sys.exit("Use a password of at least 12 characters.")
+    return first.encode("utf-8")
+
+
+def backup_keygen(out: Path) -> None:
+    """The backup key pair: the private half, password-locked, goes OFF this machine."""
+    if out.exists():
+        sys.exit(f"{out} already exists; refusing to overwrite a backup key.")
+    secret = _keep_secret(twice=True)
+    private, public = pipeline_seal.new_box_key()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _write_key(out, private, secret)
+    print("backup_pubkey:", public.hex())
+    print(f"The private backup key is in {out}, locked with your password.")
+    print("Keep it OFF this machine (a USB stick in a drawer, and a second copy elsewhere).")
+    print("Without it and its password nobody can open the kept files, you included.")
+    print("Give the agent only the backup_pubkey above: --keep-key " + public.hex())
+
+
+def _header_label(path: Path) -> str:
+    with open(path, "rb") as handle:
+        head = handle.read(len(pipeline_seal.MAGIC) + 34)
+        if len(head) < len(pipeline_seal.MAGIC) + 34 or not head.startswith(pipeline_seal.MAGIC):
+            raise pipeline_seal.SealError("not a kept file")
+        length = int.from_bytes(head[-2:], "big")
+        return handle.read(length).decode("utf-8", "replace")
+
+
+def open_kept(key_path: Path, out: Path, files) -> None:
+    """Open kept files with the backup key and its password (on any machine)."""
+    try:
+        private = serialization.load_pem_private_key(key_path.read_bytes(),
+                                                     password=_keep_secret())
+    except (ValueError, TypeError):
+        sys.exit("That password does not open the backup key.")
+    out.mkdir(parents=True, exist_ok=True)
+    failed = 0
+    for name in files:
+        path = Path(name)
+        target = out / (path.name[:-len(KEEP_SUFFIX)] if path.name.endswith(KEEP_SUFFIX)
+                        else path.name + ".open")
+        try:
+            label = _header_label(path)
+            digest = hashlib.sha256()
+            with open(path, "rb") as handle:
+                size, chunks = pipeline_seal.open_sealed(handle.read, private, label)
+                with open(target, "wb") as plain:
+                    for block in chunks:
+                        digest.update(block)
+                        plain.write(block)
+            print(f"opened {path.name} -> {target} ({size} bytes, sha256 {digest.hexdigest()})")
+        except (OSError, pipeline_seal.SealError) as exc:
+            failed += 1
+            if target.exists():
+                target.unlink()
+            print(f"NOT OPENED {path}: {exc}")
+    if failed:
+        sys.exit(1)
+
+
+def check_kept(folder: Path) -> list:
+    """Every file kept.csv lists is there, at the size a sealed file of it must have."""
+    root = Path(folder)
+    listing = root / KEEP_LIST
+    if not listing.exists():
+        return [f"{listing} does not exist: nothing has been kept here yet"]
+    problems, seen = [], 0
+    for line in listing.read_text(encoding="utf-8").splitlines()[1:]:
+        if not line.strip():
+            continue
+        _, job_id, relative, kind, size, _ = line.split(",")
+        seen += 1
+        path = root / relative
+        if not path.exists():
+            problems.append(f"missing: {relative}")
+        elif path.stat().st_size != pipeline_seal.sealed_size(int(size),
+                                                              keep_label(job_id, kind)):
+            problems.append(f"changed size: {relative}")
+    log.info("%d kept file(s) listed", seen)
+    return problems
 
 
 # ---------------------------------------------------------------- setting a machine up
@@ -654,6 +907,10 @@ def serve(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------- the loop
 
 def run(args: argparse.Namespace) -> None:
+    if bool(args.keep_dir) != bool(args.keep_key):
+        sys.exit("--keep-dir and --keep-key go together (the folder and the backup_pubkey).")
+    if args.keep_dir and args.role != "lab":
+        sys.exit("Only a lab machine keeps local copies.")
     keys = Keys(Path(args.keys), passphrase(), allow_plain=args.allow_plain_keys)
     server = Server(args.server, args.machine, keys, verify_tls=not args.insecure)
     box = None                                    # read from the keys for each job
@@ -666,6 +923,14 @@ def run(args: argparse.Namespace) -> None:
                               ner_path=args.ner_path, compare_path=args.compare_path,
                               model_path=args.model_path, token=token,
                               allow_remote=args.allow_remote_model)
+    keeper = None
+    if args.keep_dir:
+        keeper = Keeper(Path(args.keep_dir), args.keep_key, args.keep_min_free_gb)
+        if _nested(keeper.root, work.resolve()):
+            sys.exit("--keep-dir and --work must not be inside each other "
+                     "(working files are deleted).")
+        keeper.room()
+        log.info("Keeping a locked copy of every recording and its results in %s", keeper.root)
     busy: Dict[str, threading.Thread] = {}
     pause = 2.0
     log.info("Agent started: role %s, up to %s job(s) at once", args.role, args.parallel)
@@ -676,8 +941,11 @@ def run(args: argparse.Namespace) -> None:
             time.sleep(1)
             continue
         try:
-            jobs = server.call("POST", "/claim", {"max": free, "wait": 20},
-                               timeout=40).json().get("jobs", [])
+            ask = {"max": free, "wait": 20}
+            if keeper is not None:
+                keeper.room()
+                ask["keeping"] = keeper.state()
+            jobs = server.call("POST", "/claim", ask, timeout=40).json().get("jobs", [])
             pause = 2.0
         except Exception as exc:
             log.warning("Server not reached (%s); trying again in %.0f s", exc, pause)
@@ -685,7 +953,7 @@ def run(args: argparse.Namespace) -> None:
             pause = min(pause * 2, 60.0)
             continue
         for job in jobs:
-            worker = Job(server, job, args.role, target, work, box)
+            worker = Job(server, job, args.role, target, work, box, keep=keeper)
             thread = threading.Thread(target=worker.run, name=job["job_id"], daemon=True)
             busy[job["job_id"]] = thread
             thread.start()
@@ -725,6 +993,20 @@ def main(argv=None) -> None:
     r.add_argument("--insecure", action="store_true", help="tests only: skip TLS checks")
     r.add_argument("--allow-plain-keys", action="store_true",
                    help="tests only: accept unencrypted keys")
+    r.add_argument("--keep-dir", help="keep a locked copy of every recording and its "
+                                      "results here, in the archive's folders")
+    r.add_argument("--keep-key", help="the backup_pubkey printed by backup-keygen")
+    r.add_argument("--keep-min-free-gb", type=float, default=50.0,
+                   help="stop keeping (not working) below this much free space")
+    b = sub.add_parser("backup-keygen", help="make the backup key for the kept files "
+                                             "(its private half goes OFF this machine)")
+    b.add_argument("--out", required=True, help="where to write the private backup key")
+    ok = sub.add_parser("open-kept", help="open kept files with the backup key")
+    ok.add_argument("--key", required=True)
+    ok.add_argument("--out", required=True)
+    ok.add_argument("files", nargs="+")
+    ck = sub.add_parser("check-kept", help="is every kept file still there?")
+    ck.add_argument("--keep-dir", required=True)
     w = sub.add_parser("whoami", help="the address the server sees this machine call from")
     w.add_argument("--server", required=True)
     w.add_argument("--insecure", action="store_true", help="tests only: skip TLS checks")
@@ -757,6 +1039,17 @@ def main(argv=None) -> None:
         check_model(args)
     elif args.action == "serve":
         serve(args)
+    elif args.action == "backup-keygen":
+        backup_keygen(Path(args.out))
+    elif args.action == "open-kept":
+        open_kept(Path(args.key), Path(args.out), args.files)
+    elif args.action == "check-kept":
+        problems = check_kept(Path(args.keep_dir))
+        for problem in problems:
+            print(problem)
+        if problems:
+            sys.exit(1)
+        print("OK: every kept file is there.")
     else:
         run(args)
 
