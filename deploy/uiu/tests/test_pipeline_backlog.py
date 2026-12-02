@@ -100,3 +100,17 @@ def test_the_daily_file_is_written_for_the_day_asked(tmp_path):
     assert "'2026-12-02'" in sql and "COPY (" in sql
     bad, _ = _report(tmp_path, "csv", "2026-12-02'; DROP TABLE x; --")
     assert bad.returncode == 2
+
+
+def test_find_takes_only_an_id_and_only_reads(tmp_path):
+    done, sql = _report(tmp_path, "find", "c85dcf3e")
+    assert done.returncode == 0, done.stderr
+    assert "ILIKE '%c85dcf3e%'" in sql and "UPDATE" not in sql.upper().replace("UPDATED_AT", "")
+    bad, _ = _report(tmp_path, "find", "x'; DROP TABLE y; --")
+    assert bad.returncode == 2
+
+
+def test_today_also_writes_today_csv(tmp_path):
+    done, _ = _report(tmp_path, "csv", "today")
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "out" / "today.csv").exists()
