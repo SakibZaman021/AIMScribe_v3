@@ -50,9 +50,9 @@ What it does for every job:
         [--keep-dir /srv/aimscribe-kept --keep-key <backup_pubkey>]
 
     The locked local copy (optional):
-    python agent.py backup-keygen --out /media/usb/aimscribe-backup.key   (asks a password)
+    python agent.py backup-keygen          (as yourself, not root; asks a password)
     python agent.py check-kept --keep-dir /srv/aimscribe-kept   (is every kept file there?)
-    python agent.py open-kept --key /media/usb/aimscribe-backup.key --out <dir> <file.locked>...
+    python agent.py open-kept --out <dir> <file.locked>...      (asks the password)
 
 The private keys are stored encrypted with a passphrase. The passphrase
 comes from the systemd credential "agent-passphrase" (LoadCredentialEncrypted,
@@ -533,10 +533,12 @@ class Keeper:
                                                    <file name>.v1.ner.json.locked
         <keep-dir>/kept.csv     what should be there (checked by `check-kept`)
 
-    Each file is sealed to a backup key made by `backup-keygen`, whose private
-    half is kept OFF this machine with its own password. The agent holds only
-    the public half: it can write the files, never read them, and neither can
-    anyone who controls this machine. A file is never replaced once kept.
+    Each file is sealed to a backup key made by `backup-keygen`. The agent
+    holds only its public half: it can write the files, never read them. The
+    private half sits in the lab person's own home folder, locked with a
+    password only they know (scrypt + AES-256-GCM): a copy of that file is
+    useless without the password, to this machine's administrator too. A file
+    is never replaced once kept.
     """
 
     def __init__(self, folder: Path, public_hex: str, min_free_gb: float = 50.0) -> None:
@@ -647,18 +649,86 @@ def _keep_secret(twice: bool = False) -> bytes:
     return first.encode("utf-8")
 
 
+BACKUP_KEY_FORMAT = "AIMS-BACKUP-KEY-V1"
+BACKUP_SCRYPT = {"n": 2 ** 17, "r": 8, "p": 1}     # about 0.5 s and 128 MB per guess
+DEFAULT_BACKUP_KEY = Path.home() / ".aimscribe-backup" / "backup.key"
+
+
+def _password_key(secret: bytes, salt: bytes, n: int, r: int, p: int) -> bytes:
+    from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+    return Scrypt(salt=salt, length=32, n=n, r=r, p=p).derive(secret)
+
+
+def seal_backup_key(private: X25519PrivateKey, secret: bytes) -> bytes:
+    """The private backup key, locked with a password (slow to guess: scrypt)."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    raw = private.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                serialization.NoEncryption())
+    public = private.public_key().public_bytes(*RAW)
+    salt, nonce = os.urandom(16), os.urandom(12)
+    key = _password_key(secret, salt, **BACKUP_SCRYPT)
+    sealed = AESGCM(key).encrypt(nonce, raw, BACKUP_KEY_FORMAT.encode() + public)
+    b64 = lambda b: base64.b64encode(b).decode()  # noqa: E731
+    return json.dumps({"format": BACKUP_KEY_FORMAT, "public": public.hex(),
+                       "kdf": "scrypt", **BACKUP_SCRYPT, "salt": b64(salt),
+                       "nonce": b64(nonce), "sealed": b64(sealed)}, indent=1).encode()
+
+
+def open_backup_key(data: bytes, secret: bytes) -> X25519PrivateKey:
+    """The private backup key, or ValueError if the password does not open it."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    if not data.lstrip().startswith(b"{"):             # a key made by the first version
+        return serialization.load_pem_private_key(data, password=secret)
+    box = json.loads(data)
+    if box.get("format") != BACKUP_KEY_FORMAT or box.get("kdf") != "scrypt":
+        raise ValueError("not an AIMScribe backup key")
+    public = bytes.fromhex(box["public"])
+    key = _password_key(secret, base64.b64decode(box["salt"]),
+                        int(box["n"]), int(box["r"]), int(box["p"]))
+    try:
+        raw = AESGCM(key).decrypt(base64.b64decode(box["nonce"]),
+                                  base64.b64decode(box["sealed"]),
+                                  BACKUP_KEY_FORMAT.encode() + public)
+    except Exception:
+        raise ValueError("wrong password") from None
+    private = X25519PrivateKey.from_private_bytes(raw)
+    if private.public_key().public_bytes(*RAW) != public:
+        raise ValueError("the key file was changed")
+    return private
+
+
 def backup_keygen(out: Path) -> None:
-    """The backup key pair: the private half, password-locked, goes OFF this machine."""
+    """
+    The backup key pair, made on the lab machine from the command prompt:
+    the private half stays in the person's own home folder (readable by them
+    only), locked with their password; the agent is given only the public half.
+    """
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        sys.exit("Run backup-keygen as yourself, not as root or with sudo: the key belongs "
+                 "in your own home folder, which the agent's user cannot read.")
     if out.exists():
-        sys.exit(f"{out} already exists; refusing to overwrite a backup key.")
+        sys.exit(f"{out} already exists; refusing to overwrite a backup key "
+                 f"(every kept file depends on it).")
     secret = _keep_secret(twice=True)
     private, public = pipeline_seal.new_box_key()
     out.parent.mkdir(parents=True, exist_ok=True)
-    _write_key(out, private, secret)
+    try:
+        os.chmod(out.parent, 0o700)
+    except OSError:
+        pass
+    tmp = out.with_name(out.name + ".tmp")
+    tmp.write_bytes(seal_backup_key(private, secret))
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, out)
     print("backup_pubkey:", public.hex())
-    print(f"The private backup key is in {out}, locked with your password.")
-    print("Keep it OFF this machine (a USB stick in a drawer, and a second copy elsewhere).")
-    print("Without it and its password nobody can open the kept files, you included.")
+    print(f"The private backup key is in {out}: only your login can read the file, and only")
+    print("your password opens it. A copy of the file is useless without the password,")
+    print("to anyone who runs this machine too. Remember the password: without it nobody,")
+    print("you included, can open the kept files. (Later you may also copy the file to a")
+    print("USB stick as a second copy; it stays locked by the same password.)")
     print("Give the agent only the backup_pubkey above: --keep-key " + public.hex())
 
 
@@ -674,9 +744,12 @@ def _header_label(path: Path) -> str:
 def open_kept(key_path: Path, out: Path, files) -> None:
     """Open kept files with the backup key and its password (on any machine)."""
     try:
-        private = serialization.load_pem_private_key(key_path.read_bytes(),
-                                                     password=_keep_secret())
-    except (ValueError, TypeError):
+        data = key_path.read_bytes()
+    except OSError as exc:
+        sys.exit(f"The backup key cannot be read ({exc}): run this as the person who made it.")
+    try:
+        private = open_backup_key(data, _keep_secret())
+    except (ValueError, TypeError, KeyError):
         sys.exit("That password does not open the backup key.")
     out.mkdir(parents=True, exist_ok=True)
     failed = 0
@@ -999,10 +1072,12 @@ def main(argv=None) -> None:
     r.add_argument("--keep-min-free-gb", type=float, default=50.0,
                    help="stop keeping (not working) below this much free space")
     b = sub.add_parser("backup-keygen", help="make the backup key for the kept files "
-                                             "(its private half goes OFF this machine)")
-    b.add_argument("--out", required=True, help="where to write the private backup key")
+                                             "(run as yourself; asks a password)")
+    b.add_argument("--out", default=str(DEFAULT_BACKUP_KEY),
+                   help="where to write the private backup key (default: "
+                        "~/.aimscribe-backup/backup.key)")
     ok = sub.add_parser("open-kept", help="open kept files with the backup key")
-    ok.add_argument("--key", required=True)
+    ok.add_argument("--key", default=str(DEFAULT_BACKUP_KEY))
     ok.add_argument("--out", required=True)
     ok.add_argument("files", nargs="+")
     ck = sub.add_parser("check-kept", help="is every kept file still there?")

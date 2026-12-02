@@ -5,8 +5,8 @@
 #   sudo mkdir -p /etc/credstore.encrypted
 #   sudo systemd-creds encrypt --name=agent-passphrase - /etc/credstore.encrypted/agent-passphrase
 #   (type the passphrase you gave `agent.py keygen`, then Ctrl+D)
-# The locked local copy (README 2b): make the backup key OFF this machine with
-#   python agent.py backup-keygen --out /media/usb/aimscribe-backup.key
+# The locked local copy (README 2b): logged in as yourself (not root), run
+#   python3 agent.py backup-keygen      (asks a password; the key stays in your home folder)
 # put the backup_pubkey it prints below, and make the folder:
 #   sudo install -d -o aimscribe -m 700 /srv/aimscribe-kept
 # Then:

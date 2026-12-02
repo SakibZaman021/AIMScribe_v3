@@ -53,40 +53,49 @@ folders and file names as AIMScribe's archive**:
     P4326468_..._20261122.v1.ner.json.locked
 ```
 
-Each file is locked to a **backup key** that only you open, with its own password. Its
-private half is **not on this machine**, so this machine can write the files but never read
-them: not the agent, not this machine's administrator, not AIMScribe's. A kept file is
-never replaced. If the disk falls below `--keep-min-free-gb` (default 50 GB) the agent stops
-keeping (jobs still run) and the AIMScribe owner is told.
+Each file is locked to a **backup key**. The agent is given only its public half, so it can
+write the files but never read them. The private half stays **on the lab machine, in your own
+home folder**, locked with **a password only you know**:
 
-Once, on any computer:
+- only your login can read the key file (folder 700, file 600); the agent runs as another
+  user (`aimscribe`) and cannot;
+- the password is turned into the key with scrypt (slow to guess) and the key file is sealed
+  with AES-256-GCM, so a copy of the file is useless without the password, also to anyone
+  who administers the machine;
+- a kept file is never replaced. If the disk falls below `--keep-min-free-gb` (default 50 GB)
+  the agent stops keeping (jobs still run) and the AIMScribe owner is told.
+
+Once, on the lab machine, **logged in as yourself** (not root, no sudo):
 
 ```bash
-python agent.py backup-keygen --out /media/usb/aimscribe-backup.key
-#   asks a password (12+ characters) twice and prints backup_pubkey: <64 characters>
-#   keep the .key file OFF the lab machine: a USB stick in a drawer, and a second copy elsewhere
-#   without the file AND its password nobody can open the kept files, you included
+python3 agent.py backup-keygen
+#   asks a password (12+ characters) twice, writes ~/.aimscribe-backup/backup.key
+#   and prints backup_pubkey: <64 characters>
+#   remember the password: without it nobody, you included, can open the kept files
 ```
 
-Then on the lab machine:
+Then:
 
 ```bash
 sudo install -d -o aimscribe -m 700 /srv/aimscribe-kept
-python agent.py run ... --keep-dir /srv/aimscribe-kept --keep-key <backup_pubkey>
-python agent.py check-kept --keep-dir /srv/aimscribe-kept     # is every kept file there?
+python3 agent.py run ... --keep-dir /srv/aimscribe-kept --keep-key <backup_pubkey>
+python3 agent.py check-kept --keep-dir /srv/aimscribe-kept     # is every kept file there?
 ```
 
-To open kept files (on any computer, with the USB key plugged in):
+To open kept files (as yourself; the agent's user cannot):
 
 ```bash
-python agent.py open-kept --key /media/usb/aimscribe-backup.key --out ~/opened \
-    /srv/aimscribe-kept/AMADER_SUSASTHO/.../P4326468_..._20261122.v1.wav.locked
+sudo cp /srv/aimscribe-kept/AMADER_SUSASTHO/.../P4326468_..._20261122.v1.wav.locked ~/
+python3 agent.py open-kept --out ~/opened ~/P4326468_..._20261122.v1.wav.locked
 #   asks the backup password; prints each file's size and SHA-256
 ```
 
+Later you may copy `~/.aimscribe-backup/backup.key` to a USB stick as a second copy; it stays
+locked by the same password.
+
 What this cannot do: whoever administers the machine can still **delete** the files (no
-setting on a computer prevents that); `check-kept` shows anything missing. Keep the
-backup-key file and its password apart; losing either loses access to every kept file.
+setting on a computer prevents that); `check-kept` shows anything missing. Use a strong
+password: it is the only thing between a copied key file and the recordings.
 
 ## 3a. If your model already runs as an HTTP API (recommended when it does)
 

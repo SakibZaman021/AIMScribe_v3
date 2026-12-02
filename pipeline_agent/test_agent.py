@@ -493,13 +493,16 @@ def test_check_kept_finds_a_missing_or_changed_file(tmp_path):
 
 
 def test_backup_keygen_and_open_kept_with_the_password(tmp_path, monkeypatch, capsys):
+    """2 Dec 2026: the backup key stays on the lab machine, locked by the person's password."""
     tmp_path = _short(tmp_path)
+    monkeypatch.setattr(agent.os, "geteuid", lambda: 1000, raising=False)
     monkeypatch.setenv(agent.KEEP_PASSPHRASE_ENV, "a long backup password")
-    key_file = tmp_path / "usb" / "backup.key"
+    key_file = tmp_path / "home" / ".aimscribe-backup" / "backup.key"
     agent.backup_keygen(key_file)
     shown = capsys.readouterr().out
     public = shown.split("backup_pubkey:")[1].split()[0]
-    assert b"ENCRYPTED" in key_file.read_bytes()
+    stored = key_file.read_bytes()
+    assert b'"kdf": "scrypt"' in stored and b"PRIVATE KEY" not in stored
     with pytest.raises(SystemExit):
         agent.backup_keygen(key_file)                      # never overwritten
     keeper = agent.Keeper(tmp_path / "kept", public, min_free_gb=0)
@@ -511,6 +514,25 @@ def test_backup_keygen_and_open_kept_with_the_password(tmp_path, monkeypatch, ca
     monkeypatch.setenv(agent.KEEP_PASSPHRASE_ENV, "the wrong password")
     with pytest.raises(SystemExit):
         agent.open_kept(key_file, tmp_path / "again", [str(path)])
+
+
+def test_a_changed_backup_key_file_does_not_open(tmp_path, monkeypatch):
+    private, _ = pipeline_seal.new_box_key()
+    data = agent.seal_backup_key(private, b"a long backup password")
+    assert agent.open_backup_key(data, b"a long backup password").public_key().public_bytes(
+        *agent.RAW) == private.public_key().public_bytes(*agent.RAW)
+    box = json.loads(data)
+    box["public"] = "00" * 32
+    with pytest.raises(ValueError):
+        agent.open_backup_key(json.dumps(box).encode(), b"a long backup password")
+
+
+def test_backup_keygen_refuses_root(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setenv(agent.KEEP_PASSPHRASE_ENV, "a long backup password")
+    with pytest.raises(SystemExit):
+        agent.backup_keygen(tmp_path / "backup.key")
+    assert not (tmp_path / "backup.key").exists()
 
 
 def test_keep_dir_and_keep_key_go_together_and_only_for_a_lab(tmp_path):
