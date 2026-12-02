@@ -1,9 +1,7 @@
 """
-2 Dec 2026: the beta Overview's charts (insights.py, beta.js, beta.css).
-
-The owner's rule: the real dashboard does not change. So on the real server
-the page is byte-for-byte the plain file, the two beta files are 404 and so
-is /insights; on beta all three are there.
+The Insights charts (insights.py, insights.js, insights.css): built on beta
+2 Dec 2026, on the real dashboard from 3 Dec 2026 at the owner's request -
+the Overview for every hospital, Data & Lab for the hospital chosen there.
 """
 from __future__ import annotations
 
@@ -70,38 +68,33 @@ def test_nothing_recorded_is_empty_not_an_error():
 
 
 @pytest.mark.asyncio
-async def test_the_real_dashboard_does_not_change(monkeypatch):
-    monkeypatch.delenv("AIMS_ENVIRONMENT", raising=False)
+@pytest.mark.parametrize("env", [None, "beta"])
+async def test_every_dashboard_loads_the_charts_once_after_its_script(monkeypatch, env):
+    if env:
+        monkeypatch.setenv("AIMS_ENVIRONMENT", env)
+    else:
+        monkeypatch.delenv("AIMS_ENVIRONMENT", raising=False)
     page = (await dashboard.page()).body.decode()
-    plain = (BACKEND / "src" / "dashboard.html").read_text(encoding="utf-8")
-    assert page == plain
-    for name in ("beta.js", "beta.css"):
+    assert page.count("static/insights.js") == 1 and page.count("static/insights.css") == 1
+    assert page.index("static/dashboard.js") < page.index("static/insights.js")
+    for name in ("insights.js", "insights.css", "dashboard.js"):
+        assert (await dashboard.static(name)).status_code == 200
+    for name in ("beta.js", "beta.css"):             # the beta-only files are gone
         with pytest.raises(HTTPException) as no:
             await dashboard.static(name)
         assert no.value.status_code == 404
-    with pytest.raises(HTTPException) as no:
-        await insights.insights(from_date=None, to_date=None, hospital_id=None, _=None,
-                                scope=None)
-    assert no.value.status_code == 404
-    assert (await dashboard.static("dashboard.js")).status_code == 200
 
 
-@pytest.mark.asyncio
-async def test_the_beta_dashboard_loads_its_experiments_after_the_real_script(monkeypatch):
-    monkeypatch.setenv("AIMS_ENVIRONMENT", "beta")
-    page = (await dashboard.page()).body.decode()
-    real = page.index("static/dashboard.js")
-    assert real < page.index("static/beta.css") < page.index("static/beta.js")
-    for name in ("beta.js", "beta.css"):
-        assert (await dashboard.static(name)).status_code == 200
-
-
-def test_the_beta_script_obeys_the_page_policy():
-    """No inline style attributes (the page policy forbids them) and no outside requests."""
-    js = (BACKEND / "src" / "beta.js").read_text(encoding="utf-8")
+def test_the_chart_script_obeys_the_page_policy_and_the_owners_choices():
+    """No inline style attributes (the page policy forbids them), no outside requests;
+    3 Dec 2026: no 'Microphone not reported' slice, and no red radar."""
+    js = (BACKEND / "src" / "insights.js").read_text(encoding="utf-8")
     assert ' style="' not in js and "style='" not in js
     assert "http://" not in js and "https://" not in js
     assert 'api("/insights"' in js
+    assert 'k: "unknown"' not in js
+    css = (BACKEND / "src" / "insights.css").read_text(encoding="utf-8")
+    assert "bradar.low" not in css and "var(--bad-bg)" not in css
 
 
 # ---- the query itself, on a real Postgres ----

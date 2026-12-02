@@ -1,12 +1,11 @@
 """
-The beta Overview's charts (2 Dec 2026, the owner's request): a donut of how
-each recording sounded, one radar per hospital, recording length medians,
-the busiest hours and sound by day.
+The Insights charts (2 Dec 2026, the owner's request): a donut of how each
+recording sounded, one radar per hospital, recording length medians, the
+busiest hours and sound by day.
 
-**Beta only.** The owner's rule: the real dashboard's structure is not to
-change; every experiment goes on the beta server first. So this answers 404
-unless the server runs with AIMS_ENVIRONMENT=beta, and only the beta page
-loads the script that calls it (dashboard.page, `beta.js`).
+Tried on the beta server first (2 Dec); on the real dashboard from 3 Dec 2026
+at the owner's request - the Overview for every hospital, Data & Lab for the
+hospital chosen there (insights.js).
 
 Read-only, recordings database only, the same scope as the Overview: a data
 collector sees their own hospitals, a researcher may ask for "mine".
@@ -21,7 +20,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 import collectors
 import dashboard
-import environment
 from api_v2 import require_viewer
 
 router = APIRouter(prefix="/api/v2/dashboard", tags=["dashboard"])
@@ -58,8 +56,6 @@ async def insights(from_date: Optional[str] = Query(None, alias="from"),
                    hospital_id: Optional[str] = None,
                    _: None = Depends(require_viewer),
                    scope: Any = Depends(collectors.hospital_scope)):
-    if not environment.is_beta():
-        raise HTTPException(status_code=404, detail="not found")
     today = dashboard.clinic_today()
     start = dashboard._day(from_date, today)
     end = dashboard._day(to_date, today)

@@ -1623,13 +1623,6 @@ async def page() -> HTMLResponse:
         text = text.replace("<small>AIMS LAB server</small>",
                             "<small>BETA - testing server</small>", 1)
         text = text.replace("<body>", "<body>" + environment.banner_html("beta-banner"), 1)
-        # 2 Dec 2026: beta's experiments ride on top of the real page, which is
-        # served unchanged; the real server never sends these two files.
-        text = text.replace(
-            '<script src="/api/v2/dashboard/static/dashboard.js"></script>',
-            '<script src="/api/v2/dashboard/static/dashboard.js"></script>\n'
-            '<link rel="stylesheet" href="/api/v2/dashboard/static/beta.css">\n'
-            '<script src="/api/v2/dashboard/static/beta.js"></script>', 1)
     return HTMLResponse(text, headers={"Content-Security-Policy": PAGE_POLICY})
 
 
@@ -1641,17 +1634,16 @@ PAGE_POLICY = ("default-src 'none'; script-src 'self'; style-src 'self'; "
                "form-action 'none'; frame-ancestors 'none'")
 
 _STATIC = {"dashboard.css": "text/css; charset=utf-8",
-           "dashboard.js": "text/javascript; charset=utf-8"}
-# The beta server's experiments (2 Dec 2026); 404 everywhere else.
-_BETA_STATIC = {"beta.css": "text/css; charset=utf-8",
-                "beta.js": "text/javascript; charset=utf-8"}
+           "dashboard.js": "text/javascript; charset=utf-8",
+           # 3 Dec 2026: the Insights charts, tried on beta first, now everywhere.
+           "insights.css": "text/css; charset=utf-8",
+           "insights.js": "text/javascript; charset=utf-8"}
 
 
 @router.get("/static/{name}", include_in_schema=False)
 async def static(name: str) -> Response:
-    """The page's style and script. Two named files; nothing else is served."""
-    media_type = _STATIC.get(name) or (
-        _BETA_STATIC.get(name) if environment.is_beta() else None)
+    """The page's styles and scripts: these named files; nothing else is served."""
+    media_type = _STATIC.get(name)
     path = Path(__file__).with_name(name)
     if media_type is None or not path.is_file():
         raise HTTPException(status_code=404, detail="not found")
