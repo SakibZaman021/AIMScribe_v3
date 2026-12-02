@@ -3006,7 +3006,6 @@ async function loadLab() {
 }
 
 function drawLab(d) {
-  const L = d.lab;
   const cards = (d.hospitals || []).map((h) => {
     const atLab = h.at_lab || 0;
     const todayAll = (h.transcribed_today || 0) + atLab;
@@ -3024,14 +3023,6 @@ function drawLab(d) {
       + (h.old_waiting ? ` · older recordings waiting for night: <b>${num(h.old_waiting)}</b>` : "")
       + `</div></article>`;
   });
-  const words = { working: "Working", idle: "Idle", stopped: "Not calling", none: "Not set up" };
-  const tone = { working: "good", idle: "quiet", stopped: "bad", none: "quiet" };
-  cards.push(`<article class="labcard lab"><div class="top"><h4>The lab (transcript + NER)</h4>${tag(tone[L.state] || "quiet", words[L.state] || L.state)}</div>`
-    + `<div class="nums"><div><b>${num(L.working_now)}</b><small>working now</small></div>`
-    + `<div><b>${num(L.done_last_hour)}</b><small>done in the last hour</small></div>`
-    + `<div><b>${num(L.waiting)}</b><small>waiting</small></div>`
-    + `<div><b>${num(L.failed_today)}</b><small>failed today</small></div></div>`
-    + `<div class="foot">Last call ${L.last_call ? esc(when(L.last_call)) : "never"}. If it stops for 30 minutes while recordings wait, the admins are told.</div></article>`);
   $("labCards").innerHTML = cards.join("");
   $("labCards").querySelectorAll(".bar i").forEach((bar) => { bar.style.width = `${bar.dataset.pct}%`; });
   $("labHint").textContent = d.you && d.you.hospitals ? `Your hospitals: ${d.you.hospitals.map((x) => clinicName(x) || x).join(", ")}` : "Admin: every hospital";
