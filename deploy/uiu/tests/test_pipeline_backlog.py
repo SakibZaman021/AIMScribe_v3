@@ -103,9 +103,9 @@ def test_the_daily_file_is_written_for_the_day_asked(tmp_path):
 
 
 def test_find_takes_only_an_id_and_only_reads(tmp_path):
-    done, sql = _report(tmp_path, "find", "c85dcf3e")
+    done, sql = _report(tmp_path, "find", "abc12345")
     assert done.returncode == 0, done.stderr
-    assert "ILIKE '%c85dcf3e%'" in sql and "UPDATE" not in sql.upper().replace("UPDATED_AT", "")
+    assert "ILIKE '%abc12345%'" in sql and "UPDATE" not in sql.upper().replace("UPDATED_AT", "")
     bad, _ = _report(tmp_path, "find", "x'; DROP TABLE y; --")
     assert bad.returncode == 2
 
