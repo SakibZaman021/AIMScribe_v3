@@ -66,3 +66,37 @@ def test_status_reads_only(tmp_path):
     done, sql = _run(tmp_path, "status", rows=1)
     assert done.returncode == 0
     assert "UPDATE" not in sql and "held: " in sql
+
+
+# ---- pipeline-report.sh: the owner's log (2 Dec 2026); it only reads ----
+
+def _report(tmp_path: Path, *args: str) -> tuple:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    log = tmp_path / "sql.log"
+    docker = bin_dir / "docker"
+    docker.write_text("#!/usr/bin/env bash\n"
+                      f'printf "%s\n" "$@" >> "{log.as_posix()}"\necho "OK"\n',
+                      encoding="utf-8", newline="\n")
+    docker.chmod(0o755)
+    env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+               PIPELINE_REPORT_DIR=str(tmp_path / "out"))
+    done = subprocess.run(["bash", str(HERE / "pipeline-report.sh"), *args], env=env,
+                          capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    return done, (log.read_text(encoding="utf-8") if log.exists() else "")
+
+
+def test_the_report_only_reads(tmp_path):
+    done, sql = _report(tmp_path)
+    assert done.returncode == 0, done.stderr
+    for word in ("UPDATE", "DELETE", "INSERT", "DROP"):
+        assert word not in sql.upper().replace("UPDATED_AT", "")
+
+
+def test_the_daily_file_is_written_for_the_day_asked(tmp_path):
+    done, sql = _report(tmp_path, "csv", "2026-12-02")
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "out" / "2026-12-02.csv").exists()
+    assert "'2026-12-02'" in sql and "COPY (" in sql
+    bad, _ = _report(tmp_path, "csv", "2026-12-02'; DROP TABLE x; --")
+    assert bad.returncode == 2
