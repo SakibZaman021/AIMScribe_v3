@@ -55,6 +55,7 @@ import io
 import json
 import logging
 import os
+import re
 import time
 import zipfile
 from dataclasses import dataclass
@@ -641,10 +642,31 @@ def archive_folder(f: Dict[str, Any]) -> str:
     return "/".join(parts)
 
 
+# 3 Dec 2026: Windows' own "Extract all" skips, without a word, every file whose
+# full path passes 260 characters, and leaves its folder empty. The archive's
+# visit folder (<patient uuid>_<doctor>_visit-<id>, up to 57 characters) under
+# Downloads\<zip name>\ pushed real transcripts to about 290. In the ZIP the
+# visit folder is therefore just visit-<id>; the files keep the archive's own
+# names (they carry the patient, doctor and visit), and manifest.csv gives each
+# recording's full archive folder.
+_VISIT = re.compile(r"visit-?[A-Za-z0-9-]{1,40}$")
+ZIP_PATH_MAX = 175            # with Downloads\<zip name>\ in front: under 260
+
+
+def zip_folder(f: Dict[str, Any]) -> str:
+    """The recording's folder inside the ZIP: clinic/doctor/day/visit-<id>."""
+    parts = archive_folder(f).split("/")
+    if len(parts) >= 4:
+        visit = _VISIT.search(parts[3])
+        parts = parts[:3] + [visit.group(0) if visit else parts[3][-24:]]
+    return "/".join(parts)
+
+
 def archive_names(f: Dict[str, Any]) -> Dict[str, str]:
-    """Each file of a recording as the ZIP names it: exactly as in the archive."""
+    """Each file of a recording as the ZIP names it: the archive's own file
+    names, in clinic/doctor/day/visit-<id> folders (short enough for Windows)."""
     safe = downloads._SAFE_NAME
-    folder = archive_folder(f)
+    folder = zip_folder(f)
     audio = safe.sub("-", _plain_name(f["object_key"]))[:200]
     stem = safe.sub("-", f.get("stem") or audio.rsplit(".v", 1)[0])[:180]
     run = f.get("lab_run") or 1
@@ -677,8 +699,11 @@ def readme(batch, sel: Selection, files: int) -> str:
         f"{batch['selection_total']} in the selection, oldest first ({files} recordings)",
         f"Prepared for {batch['email']} on {datetime.now().astimezone():%Y-%m-%d %H:%M %Z}",
         "",
-        "Folders and file names are the archive's own:",
-        "    clinic / doctor / day / visit / <file name>",
+        "File names are the archive's own; folders are",
+        "    clinic / doctor / day / visit-<id> / <file name>",
+        "(the archive's visit folder is shortened so that Windows' own",
+        "\"Extract all\" can open every file; manifest.csv gives each",
+        "recording's full archive folder).",
         "Each recording's folder holds:",
         *[f"    - {what[c]}" for c in contents],
         "A file the archive or the lab does not have yet is left out, and",
@@ -863,11 +888,12 @@ async def download_batch(batch_id: int, request: Request):
         event_type="recordings.batch_started", actor_type="admin", actor_id=person.email,
         detail={"batch": batch_id, "batch_no": batch["batch_no"], "files": len(files),
                 "attempt": batch["attempts"] + 1, "selection": sel.describe()})
+    # Short (3 Dec 2026): Windows extracts into a folder of this name, and every
+    # character here is one fewer for the paths inside (zip_folder).
     name = downloads._SAFE_NAME.sub("-", "_".join(
-        str(x) for x in ("AIMScribe", batch["hospital_id"] or "all-clinics",
-                         batch["date_from"].isoformat(), batch["date_to"].isoformat(),
-                         f"batch{batch['batch_no']}",
-                         f"files{batch['first_no']}-{batch['last_no']}")))[:180] + ".zip"
+        str(x) for x in ("AIMScribe", batch["hospital_id"] or "all",
+                         f"b{batch['batch_no']}",
+                         f"{batch['date_from']:%m%d}-{batch['date_to']:%m%d}")))[:60] + ".zip"
     return StreamingResponse(_stream(batch, sel, files, lim), media_type="application/zip",
                              headers={"Content-Disposition": f'attachment; filename="{name}"',
                                       "Cache-Control": "no-store",
