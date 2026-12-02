@@ -248,6 +248,9 @@ REQUIRED: List[Tuple[str, str, str, str]] = [
      _check_allows("portal_people", "role", "auditor")),
     # Without it the sound map cannot be stored or shown.
     ("057_v3_sound_map.sql", "recordings", "table sound_maps", _table("sound_maps")),
+    # Without it a bulk download carries the audio only (no prescription, transcript, NER).
+    ("058_v3_batch_contents.sql", "recordings", "column portal_batches.contents",
+     _column("portal_batches", "contents")),
     ("clinical/001_aims_clinical.sql", "clinical", "table encounters", _table("encounters")),
     # Without it a visit's files are not registered and v_visit_folder is missing.
     ("clinical/006_visit_folder.sql", "clinical", "table visit_objects",

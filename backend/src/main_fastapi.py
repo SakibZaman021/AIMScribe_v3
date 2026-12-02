@@ -292,6 +292,9 @@ app.include_router(downloads.router)
 # Many at once: numbered batches of a selection, one ZIP each (bulk.py).
 import bulk  # noqa: E402
 app.include_router(bulk.router)
+# The Data & Lab page: what reached the lab and came back (datalab.py, 2 Dec 2026).
+import datalab  # noqa: E402
+app.include_router(datalab.router)
 # Channel B: CMED's server sends API 2 and prescriptions here (SRS 3.2 §6.2).
 app.include_router(clinical_router)
 # Interface 4: the same, in plain JSON keyed by CMED's visit_id (clinical_v4.py).

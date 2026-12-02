@@ -2259,7 +2259,10 @@ async def test_batches_hand_out_a_selection_without_repeats_or_gaps(dbs, monkeyp
             assert all(r["status"] == "OK" for r in rows)
             for r in rows:
                 assert z.read(r["file"]) == _wav_for(r["session_id"])
-                assert "PBULK" not in r["file"]                 # no patient id
+                # 058: the archive's own folders and names (the owner's choice, 2 Dec)
+                assert r["file"].startswith("HOSP003/DRBULK") and r["file"].endswith(".v1.wav")
+                assert r["folder"] + r["file"].rsplit("/", 1)[-1] == r["file"]
+                assert (r["prescription"], r["transcript"], r["ner"]) == ("none yet",) * 3
                 assert r["sha256"] == hashlib.sha256(_wav_for(r["session_id"])).hexdigest()
             got += [r["session_id"] for r in rows]
 
@@ -2292,6 +2295,186 @@ async def test_batches_hand_out_a_selection_without_repeats_or_gaps(dbs, monkeyp
         assert [b["outcome"] for b in listed] == ["completed"] * 4
     _unserve()
     assert sorted(got) == sorted(made)                         # every file, once
+
+
+_RX = '{"medicines": [{"name": "Napa", "dose": "500 mg"}]}'.encode("utf-8")
+
+
+async def _with_prescription_and_lab(dbs, sid, *, lab: bool):
+    """058: give a bulk recording CMED's prescription copy and, if asked, a finished
+    lab run with its transcript and NER."""
+    async with dbs.rec.acquire() as conn:
+        akey = await conn.fetchval("SELECT object_key FROM cloud_copies "
+                                   "WHERE session_id = $1 AND kind = 'audio'", sid)
+    await dbs.repo.record_cloud_copy(
+        session_id=sid, kind="json", version=1,
+        object_key=akey.replace(".wav.enc", ".json.enc"), byte_length=len(_RX) + 200,
+        sha256=b"\x33" * 32, plain_sha256=hashlib.sha256(_RX).digest())
+    if not lab:
+        return akey
+    job = "lab_" + hashlib.sha256(sid.encode()).hexdigest()[:32]
+    async with dbs.rec.acquire() as conn:
+        await conn.execute("""
+            INSERT INTO pipeline_jobs (job_id, kind, rec, session_id, copy_object_key,
+                                       audio_sha256, audio_bytes, state, done_at)
+            VALUES ($1, 'lab', $2, $3, $4, $5, 100, 'done', now())
+        """, job, "rec_" + job[4:], sid, akey, hashlib.sha256(_wav_for(sid)).digest())
+        for kind, body in (("transcript", {"language": "bn", "text": "জ্বর তিন দিন",
+                                           "segments": []}),
+                           ("ner", {"entities": [{"type": "symptom", "text": "জ্বর"}]})):
+            await conn.execute("""
+                INSERT INTO pipeline_results (job_id, kind, body, body_sha256, model,
+                                              model_version)
+                VALUES ($1, $2, $3::jsonb, $4, 'lab-model', '1')
+            """, job, kind, json.dumps(body, ensure_ascii=False), b"\x01" * 32)
+    return akey
+
+
+async def test_a_batch_carries_prescription_transcript_and_ner_in_archive_folders(dbs,
+                                                                                 monkeypatch):
+    """058 (the Data & Lab page): each recording's folder in the ZIP holds the audio,
+    CMED's prescription and the lab's transcript and NER, named as in the archive;
+    a lab-finished-only selection leaves out what the lab has not done."""
+    import httpx
+    day = date(2026, 8, 9)
+    finished = await _bulk_recording(dbs, "PLABA", "DRLABX", day, 1)
+    waiting = await _bulk_recording(dbs, "PLABB", "DRLABX", day, 2)
+    fkey = await _with_prescription_and_lab(dbs, finished, lab=True)
+    await _with_prescription_and_lab(dbs, waiting, lab=False)
+    asked = []
+
+    def worker(request):
+        expect = json.loads(request.content)["expect"]
+        asked.append(expect["kind"])
+        body = _RX if expect["kind"] == "json" else _wav_for(expect["session_id"])
+        return httpx.Response(200, content=body, headers={"Content-Length": str(len(body))})
+
+    who = {"value": ""}
+    sel = {"hospital_id": "HOSP003", "from": day.isoformat(), "to": day.isoformat(),
+           "doctors": ["DRLABX"]}
+    H = {"X-AIMS-Portal": "1"}
+    async with _bulk_app(dbs, monkeypatch, who, worker) as client:
+        await _researcher(client, who, "lab-bulk@uni.example")
+        view = (await client.get("/api/v2/dashboard/bulk/preview",
+                                 params={**sel, "doctor": "DRLABX", "lab_only": "true"})).json()
+        assert (view["total"], view["lab_finished"], view["with_prescription"]) == (1, 1, 1)
+        assert view["selection"]["lab_only"] is True
+
+        # Lab finished only, all four files: the one finished recording.
+        batch = (await client.post("/api/v2/dashboard/bulk/batches",
+                                   json={**sel, "lab_only": True}, headers=H)).json()
+        assert batch["contents"] == ["audio", "prescription", "transcript", "ner"]
+        assert batch["lab_only"] is True and batch["files"] == 1
+        z, rows = _zip_of(await client.get(batch["url"]))
+        [row] = rows
+        assert row["session_id"] == finished and row["status"] == "OK"
+        folder = fkey.rsplit("/", 1)[0].replace("copies/", "", 1) + "/"
+        stem = fkey.rsplit("/", 1)[1][:-len(".v1.wav.enc")]
+        assert row["folder"] == folder
+        assert row["file"] == f"{folder}{stem}.v1.wav"
+        assert row["prescription"] == f"{folder}{stem}.v1.json"
+        assert row["transcript"] == f"{folder}{stem}.v1.transcript.json"
+        assert row["ner"] == f"{folder}{stem}.v1.ner.json"
+        assert z.read(row["file"]) == _wav_for(finished)
+        assert z.read(row["prescription"]) == _RX
+        assert json.loads(z.read(row["transcript"]))["text"] == "জ্বর তিন দিন"
+        assert json.loads(z.read(row["ner"]))["entities"][0]["type"] == "symptom"
+        assert "PLABA" in row["file"]                       # the archive's own name
+        assert sorted(asked) == ["audio", "json"]
+
+        # Every recording, prescription only: the waiting one, with no lab files.
+        batch = (await client.post("/api/v2/dashboard/bulk/batches",
+                                   json={**sel, "contents": ["prescription"]},
+                                   headers=H)).json()
+        z, rows = _zip_of(await client.get(batch["url"]))
+        [row] = rows
+        assert row["session_id"] == waiting and row["status"] == "OK"
+        assert (row["file"], row["transcript"], row["ner"]) == ("not asked for",) * 3
+        assert z.read(row["prescription"]) == _RX
+        assert not any(n.endswith(".wav") for n in z.namelist())
+
+        bad = await client.post("/api/v2/dashboard/bulk/batches",
+                                json={**sel, "contents": ["photos"]}, headers=H)
+        assert bad.status_code == 400
+    _unserve()
+
+
+async def test_the_data_and_lab_page_shows_each_step_of_a_researchers_hospital(dbs,
+                                                                             monkeypatch):
+    """The Data & Lab page (2 Dec 2026): each recording's steps, its archive folder,
+    and whether you downloaded it; a researcher sees only their own hospitals."""
+    import httpx
+    import datalab
+    day = date(2026, 8, 11)
+    done = await _bulk_recording(dbs, "PDLA", "DRDLAB", day, 1)
+    waiting = await _bulk_recording(dbs, "PDLB", "DRDLAB", day, 2)
+    old = await _bulk_recording(dbs, "PDLC", "DRDLAB", day, 3)
+    unconfirmed = await _bulk_recording(dbs, "PDLD", "DRDLAB", day, 4)
+    fkey = await _with_prescription_and_lab(dbs, done, lab=True)
+    for sid, note in ((waiting, None), (old, datalab.HELD)):
+        async with dbs.rec.acquire() as conn:
+            akey = await conn.fetchval("SELECT object_key FROM cloud_copies "
+                                       "WHERE session_id = $1 AND kind = 'audio'", sid)
+            await conn.execute("""
+                INSERT INTO pipeline_jobs (job_id, kind, rec, session_id, copy_object_key,
+                                           audio_sha256, last_error)
+                VALUES ($1, 'lab', $2, $3, $4, $5, $6)
+            """, "lab_" + hashlib.sha256(sid.encode()).hexdigest()[:32], "rec_x" + sid[:20],
+                sid, akey, b"\x00" * 32, note)
+    async with dbs.rec.acquire() as conn:
+        await conn.execute("UPDATE sessions SET confirmation = 'unconfirmed' "
+                           "WHERE session_id = $1", unconfirmed)
+
+    def worker(request):
+        body = _wav_for(json.loads(request.content)["expect"]["session_id"])
+        return httpx.Response(200, content=body, headers={"Content-Length": str(len(body))})
+
+    who = {"value": ""}
+    async with _bulk_app(dbs, monkeypatch, who, worker) as client:
+        client._transport.app.include_router(datalab.router)
+        await _researcher(client, who, "lab-page@uni.example")
+        q = {"hospital_id": "HOSP003", "from": day.isoformat(), "to": day.isoformat()}
+        listed = (await client.get("/api/v2/dashboard/lab/recordings", params=q)).json()
+        mine = {r["session_id"]: r for r in listed["recordings"]
+                if r["doctor_id"] == "DRDLAB"}
+        assert mine[done]["lab"] == "finished" and mine[done]["filed"] is False
+        assert mine[done]["transcript_chars"] == len("জ্বর তিন দিন")
+        assert mine[done]["ner_entities"] == 1 and mine[done]["prescription"] is True
+        folder = fkey.rsplit("/", 1)[0].replace("copies/", "", 1)
+        assert mine[done]["folder"].endswith("/" + folder + "/")
+        assert mine[done]["visit"] == folder.rsplit("/", 1)[-1]
+        assert (mine[waiting]["lab"], mine[old]["lab"]) == ("waiting", "old")
+        assert mine[unconfirmed]["lab"] == "not_confirmed"
+        assert not any(r["downloaded_by_you"] for r in mine.values())
+
+        found = (await client.get("/api/v2/dashboard/lab/recordings",
+                                  params={**q, "find": "PDLA"})).json()["recordings"]
+        assert [r["session_id"] for r in found] == [done]
+        todo = (await client.get("/api/v2/dashboard/lab/recordings",
+                                 params={**q, "state": "not_mine"})).json()["recordings"]
+        assert done in [r["session_id"] for r in todo]
+
+        # Downloaded in a batch: no longer "not downloaded by you".
+        H = {"X-AIMS-Portal": "1"}
+        batch = (await client.post("/api/v2/dashboard/bulk/batches",
+                                   json={**q, "doctors": ["DRDLAB"], "lab_only": True},
+                                   headers=H)).json()
+        _zip_of(await client.get(batch["url"]))
+        todo = (await client.get("/api/v2/dashboard/lab/recordings",
+                                 params={**q, "state": "not_mine"})).json()["recordings"]
+        assert done not in [r["session_id"] for r in todo]
+
+        summary = (await client.get("/api/v2/dashboard/lab/summary")).json()
+        [h] = [h for h in summary["hospitals"] if h["hospital_id"] == "HOSP003"]
+        assert h["transcribed_total"] >= 1 and h["old_waiting"] >= 1 and h["at_lab"] >= 1
+        assert summary["you"]["hospitals"] == ["HOSP003"]
+
+        other = await client.get("/api/v2/dashboard/lab/recordings",
+                                 params={**q, "hospital_id": "HOSP999"})
+        assert other.status_code == 403 and "Not your hospital" in other.json()["detail"]
+        assert (await client.get("/api/v2/dashboard/lab/recordings",
+                                 params={**q, "find": "50%"})).status_code == 400
+    _unserve()
 
 
 async def test_batch_hours_daily_limit_and_a_stopped_batch(dbs, monkeypatch):
