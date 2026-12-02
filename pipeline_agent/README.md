@@ -28,13 +28,65 @@ The administrator enrols the machine and sends back its **machine id**.
 ## 2. Run
 
 ```bash
-python agent.py run --server https://aimscribe.iriic.uiu.ac.bd \
+python agent.py run --server https://aimscribe.iriic.uiu.ac.bd:9443 \
     --machine <machine id> --keys /etc/aimscribe-agent \
     --role lab --command "python /opt/rahat/run.py" --parallel 2
 ```
 
 Run it as a service (systemd) so it restarts with the machine. It only makes outbound
-HTTPS calls, so no port has to be opened.
+HTTPS calls, so no port has to be opened. The beta server is
+`https://aimscribe.iriic.uiu.ac.bd:9443`: the address without `:9443` is the live clinic
+server, where the pipeline is switched off (every pipeline call answers 404).
+
+## 2b. Keeping a locked copy of every recording (2 Dec 2026)
+
+By default the agent deletes the audio when a job ends. With `--keep-dir` and `--keep-key`
+it first keeps a copy of the recording and of its transcript and NER, in the **same
+folders and file names as AIMScribe's archive**:
+
+```
+/srv/aimscribe-kept/
+  kept.csv                                   what should be there (check-kept reads it)
+  AMADER_SUSASTHO/DR4290371/2026-11-22/P4326468_DR4290371_VIS-T-40298/
+    P4326468_..._20261122.v1.wav.locked
+    P4326468_..._20261122.v1.transcript.json.locked
+    P4326468_..._20261122.v1.ner.json.locked
+```
+
+Each file is locked to a **backup key** that only you open, with its own password. Its
+private half is **not on this machine**, so this machine can write the files but never read
+them: not the agent, not this machine's administrator, not AIMScribe's. A kept file is
+never replaced. If the disk falls below `--keep-min-free-gb` (default 50 GB) the agent stops
+keeping (jobs still run) and the AIMScribe owner is told.
+
+Once, on any computer:
+
+```bash
+python agent.py backup-keygen --out /media/usb/aimscribe-backup.key
+#   asks a password (12+ characters) twice and prints backup_pubkey: <64 characters>
+#   keep the .key file OFF the lab machine: a USB stick in a drawer, and a second copy elsewhere
+#   without the file AND its password nobody can open the kept files, you included
+```
+
+Then on the lab machine:
+
+```bash
+sudo install -d -o aimscribe -m 700 /srv/aimscribe-kept
+python agent.py run ... --keep-dir /srv/aimscribe-kept --keep-key <backup_pubkey>
+python agent.py check-kept --keep-dir /srv/aimscribe-kept     # is every kept file there?
+```
+
+To open kept files (on any computer, with the USB key plugged in):
+
+```bash
+python agent.py open-kept --key /media/usb/aimscribe-backup.key --out ~/opened \
+    /srv/aimscribe-kept/AMADER_SUSASTHO/.../P4326468_..._20261122.v1.wav.locked
+#   asks the backup password; prints each file's size and SHA-256
+```
+
+What this cannot do: whoever administers the machine can still **delete** the files (no
+setting on a computer prevents that); `check-kept` shows anything missing. Keep the
+backup-key file and its password apart; losing either loses access to every kept file.
 
 ## 3a. If your model already runs as an HTTP API (recommended when it does)
 

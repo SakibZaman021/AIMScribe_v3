@@ -416,6 +416,10 @@ async def sweep(force: bool = False) -> Dict[str, int]:
                        j.audio_bytes, j.run
                   FROM pipeline_jobs j
                  WHERE j.kind = 'lab' AND j.state = 'done'
+                   -- 2 Dec 2026: only once a metrics machine is enrolled; before that a
+                   -- waiting compare job would only raise 'stalled' alerts on the real server
+                   AND EXISTS (SELECT 1 FROM pipeline_machines m
+                                WHERE m.role = 'metrics' AND m.revoked_at IS NULL)
                    AND NOT EXISTS (SELECT 1 FROM pipeline_jobs c WHERE c.kind = 'compare'
                                       AND c.copy_object_key = j.copy_object_key
                                       AND c.run = j.run)
@@ -449,6 +453,30 @@ def _holds(job: Dict[str, Any], machine: Dict[str, Any]) -> None:
 class ClaimRequest(BaseModel):
     max: int = Field(4, ge=1, le=16)
     wait: int = Field(20, ge=0, le=25)
+    # 2 Dec 2026: a lab agent that keeps a locked copy of each recording says
+    # here when its disk is too full to keep more ("full"); the owner is told.
+    keeping: Optional[Literal["ok", "full", "off"]] = None
+
+
+def keep_as(job: Dict[str, Any]) -> Dict[str, str]:
+    """
+    Where a lab agent keeps its locked copy of a job (2 Dec 2026, the owner's
+    request): the same folder and file name as the archive copy in the bucket,
+    e.g. {"folder": "AALO_KARAIL/258-4/2026-11-19/<visit>", "name": "<stem>.v1"}.
+    """
+    folder, _, _ = (job["copy_object_key"] or "").rpartition("/")
+    return {"folder": folder, "name": f"{_stem(job['copy_object_key'])}.v{job['run']}"}
+
+
+async def _keeping_report(machine: Dict[str, Any], state: Optional[str]) -> None:
+    if state != "full":
+        return
+    await _repo().alert_once(
+        alert_type="pipeline_keep_full", group=f"pipeline_keep_full:{machine['machine_id']}",
+        window=timedelta(hours=12), severity="warning",
+        detail={"machine": machine["name"],
+                "fix": "free space on the lab machine's keep folder; jobs still run, "
+                       "but no local copy is kept until then"})
 
 
 @router.post("/claim")
@@ -459,6 +487,10 @@ async def claim(body: ClaimRequest, machine=Depends(require_machine)):
     when none came. A machine never holds more than its max_inflight.
     """
     kind = ROLE_KIND[machine["role"]]
+    try:
+        await _keeping_report(machine, body.keeping)
+    except Exception as exc:                        # a report never stops the claim
+        logger.warning("Could not record the keep-folder report: %s", exc)
     deadline = time.monotonic() + body.wait
     while True:
         await sweep()
@@ -487,6 +519,8 @@ async def claim(body: ClaimRequest, machine=Depends(require_machine)):
                      "audio_sha256": bytes(job["audio_sha256"]).hex(),
                      "audio_bytes": job["audio_bytes"], "steps": list(STEPS[kind]),
                      "lease_until": job["lease_until"].isoformat()})
+        if kind == "lab":
+            jobs[-1]["keep_as"] = keep_as(job)
     if jobs:
         await _repo().audit(event_type="pipeline.claimed", actor_type="device",
                             actor_id=machine["name"],
