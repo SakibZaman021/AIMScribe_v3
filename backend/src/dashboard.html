@@ -352,10 +352,13 @@
           <button type="button" class="q" aria-label="About the lab" data-tip="Every confirmed recording goes to the lab (Rahat's transcript and NER) as soon as it is archived. Recordings archived before 2 Dec go at night, 21:00-06:00. The lab's files are put in each recording's archive folder, next to the audio and CMED's prescription.">?</button>
           <span class="hint" id="labHint"></span></div>
         <div class="body">
-          <ol class="steps" aria-label="Every recording moves through these steps">
-            <li>Recorded</li><li>Confirmed by CMED</li><li>Archived: audio + prescription</li>
-            <li class="s-info">At the lab</li><li class="s-good">Transcript + NER filed</li>
-            <li class="s-good">Downloaded by you</li>
+          <ol class="stepper" aria-label="Every recording moves through these steps">
+            <li class="st"><span class="st-dot">1</span><span class="st-label">Recorded</span></li>
+            <li class="st"><span class="st-dot">2</span><span class="st-label">Confirmed by CMED</span></li>
+            <li class="st"><span class="st-dot">3</span><span class="st-label">Archived with its prescription</span></li>
+            <li class="st st-info"><span class="st-dot">4</span><span class="st-label">At the lab</span></li>
+            <li class="st st-good"><span class="st-dot">5</span><span class="st-label">Transcript and NER filed</span></li>
+            <li class="st st-good"><span class="st-dot">6</span><span class="st-label">Downloaded by you</span></li>
           </ol>
           <div class="labcards" id="labCards" role="status"></div>
         </div>
