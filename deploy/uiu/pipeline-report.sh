@@ -18,7 +18,7 @@ if [ "${1:-}" = "csv" ]; then
     day="${2:-$(TZ=Asia/Dhaka date -d yesterday +%F)}"
     case "$day" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;; *) echo "DAY is YYYY-MM-DD" >&2; exit 2 ;; esac
     mkdir -p "$OUT"
-    sql -q -c "\\copy (
+    sql -q -c "COPY (
         SELECT s.hospital_id AS clinic, s.doctor_id AS doctor, s.session_date AS recorded_on,
                regexp_replace(j.copy_object_key, '^.*/', '') AS audio_file,
                to_char(j.created_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM-DD HH24:MI') AS queued,
