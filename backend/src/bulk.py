@@ -20,10 +20,20 @@ confirmed late for a day already downloaded is simply in the next batch.
 Each file goes the way a single download does - a five-minute link to the
 sealed copy, decrypted by the archive worker, checked against the archived
 file's SHA-256 - and is written straight into the ZIP as it streams. Nothing
-decrypted is written to any disk. The ZIP holds a README, the WAVs in
-clinic/day/doctor folders, and manifest.csv with each file's session,
-length, SHA-256 and whether it arrived. No file name carries a patient
-identifier.
+decrypted is written to any disk.
+
+2 Dec 2026 (the owner's Data & Lab page, 058): a batch carries, for each
+recording, any of the four files the archive keeps for it - the audio, CMED's
+prescription (the clinical JSON), and the lab's transcript and NER - in the
+archive's own folders and names:
+
+    AALO_KARAIL/306-1/2026-12-02/<patient>_306-1_visit-<id>/
+        <stem>.v1.wav  <stem>.v1.json  <stem>.v1.transcript.json  <stem>.v1.ner.json
+
+plus a README and manifest.csv (one line per recording: what arrived, its
+SHA-256, why anything did not). A batch may ask for only the recordings the
+lab has finished. A recording counts as downloaded once its batch arrived
+with every file it asked for that existed then.
 
 Limits (an admin has none of the first three):
 
@@ -75,7 +85,8 @@ PROGRESS_EVERY = 30.0          # seconds between progress writes while streaming
 MAX_DAYS = 366
 BUSY_TRIES = 40                # the worker busy with other downloads: ~2 minutes
 BUSY_WAIT = 3.0
-SIZES = (50, 100, 150, 200, 500, 1000)
+SIZES = (50, 100, 150, 200, 250, 500, 1000)
+CONTENTS = ("audio", "prescription", "transcript", "ner")
 
 
 # ------------------------------------------------------------------ settings
@@ -163,12 +174,15 @@ class Selection:
     start: date
     end: date
     doctors: Optional[Tuple[str, ...]]      # None: every doctor
+    lab_only: bool = False                  # 058: only recordings the lab has finished
 
     @property
     def key(self) -> str:
-        return hashlib.sha256(json.dumps(
-            [self.hospital_id, self.start.isoformat(), self.end.isoformat(),
-             list(self.doctors) if self.doctors else None]).encode("utf-8")).hexdigest()
+        parts = [self.hospital_id, self.start.isoformat(), self.end.isoformat(),
+                 list(self.doctors) if self.doctors else None]
+        if self.lab_only:
+            parts.append("lab")
+        return hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()
 
     def describe(self, clinic_name: Optional[str] = None) -> str:
         where = clinic_name or self.hospital_id or "every clinic"
@@ -177,11 +191,11 @@ class Selection:
         who = ("every doctor" if not self.doctors
                else ", ".join(self.doctors) if len(self.doctors) <= 6
                else f"{len(self.doctors)} doctors")
-        return f"{where}, {days}, {who}"
+        return f"{where}, {days}, {who}" + (", lab finished only" if self.lab_only else "")
 
 
 def selection_of(hospital_id: Optional[str], start: Optional[str], end: Optional[str],
-                 doctors: Optional[Sequence[str]]) -> Selection:
+                 doctors: Optional[Sequence[str]], lab_only: bool = False) -> Selection:
     today = dashboard.clinic_today()
     first = dashboard._day(start, today)
     last = dashboard._day(end, first)
@@ -192,7 +206,7 @@ def selection_of(hospital_id: Optional[str], start: Optional[str], end: Optional
                             detail=f"choose at most {MAX_DAYS} days at a time")
     clinic = dashboard._clinic(hospital_id)
     chosen = sorted({dashboard._clinic(d) for d in (doctors or []) if d})
-    return Selection(clinic, first, last, tuple(chosen) or None)
+    return Selection(clinic, first, last, tuple(chosen) or None, bool(lab_only))
 
 
 # Every file in a selection that can be downloaded: confirmed, copied, with a
@@ -200,7 +214,8 @@ def selection_of(hospital_id: Optional[str], start: Optional[str], end: Optional
 # one never cut is one file (part 0). Oldest first, always in the same order.
 _FILES = """
 SELECT f.session_id, f.part_no, f.hospital_id, f.doctor_id, f.session_date,
-       f.local_start, f.seconds, f.parts, c.object_key, c.plain_sha256, c.bytes, f.stem
+       f.local_start, f.seconds, f.parts, c.object_key, c.plain_sha256, c.bytes, f.stem,
+       js.json_key, js.json_sha256, lab.lab_job, lab.lab_run
   FROM (
     SELECT s.session_id, COALESCE(p.part_no, 0) AS part_no,
            COALESCE(p.file_stem, s.file_stem) AS stem, s.hospital_id,
@@ -223,6 +238,25 @@ SELECT f.session_id, f.part_no, f.hospital_id, f.doctor_id, f.session_date,
        AND regexp_replace(c.object_key, '^.*/', '') = f.stem || '.v' || c.version || '.wav.enc'
      ORDER BY c.version DESC LIMIT 1
   ) c ON true
+  LEFT JOIN LATERAL (
+    -- 058: CMED's prescription, the clinical JSON copied beside the audio
+    SELECT j.object_key AS json_key, j.plain_sha256 AS json_sha256 FROM cloud_copies j
+     WHERE j.session_id = f.session_id AND j.kind = 'json' AND j.plain_sha256 IS NOT NULL
+       AND j.removed_at IS NULL
+       AND regexp_replace(j.object_key, '^.*/', '') = f.stem || '.v' || j.version || '.json.enc'
+     ORDER BY j.version DESC LIMIT 1
+  ) js ON true
+  LEFT JOIN LATERAL (
+    -- 058: the lab's newest finished run of this audio, with both its results
+    SELECT p.job_id AS lab_job, p.run AS lab_run FROM pipeline_jobs p
+     WHERE p.kind = 'lab' AND p.copy_object_key = c.object_key AND p.state = 'done'
+       AND EXISTS (SELECT 1 FROM pipeline_results r
+                    WHERE r.job_id = p.job_id AND r.kind = 'transcript')
+       AND EXISTS (SELECT 1 FROM pipeline_results r
+                    WHERE r.job_id = p.job_id AND r.kind = 'ner')
+     ORDER BY p.run DESC LIMIT 1
+  ) lab ON true
+ WHERE NOT $4::boolean OR lab.lab_job IS NOT NULL
  ORDER BY f.session_date, f.opened_at NULLS LAST, f.session_id, f.part_no
 """
 
@@ -239,7 +273,8 @@ SELECT session_id, COALESCE(part_no, 0) FROM portal_downloads
 
 
 async def _files(conn, sel: Selection, *, any_doctor: bool = False) -> List[Dict[str, Any]]:
-    rows = [dict(r) for r in await conn.fetch(_FILES, sel.start, sel.end, sel.hospital_id)]
+    rows = [dict(r) for r in await conn.fetch(_FILES, sel.start, sel.end, sel.hospital_id,
+                                              sel.lab_only)]
     if sel.doctors and not any_doctor:
         wanted = set(sel.doctors)
         rows = [r for r in rows if r["doctor_id"] in wanted]
@@ -295,6 +330,20 @@ async def _running(conn, *, email: Optional[str] = None,
     """, email, other_than))
 
 
+def _get(row, key: str, default=None):
+    try:
+        value = row[key]
+    except (KeyError, IndexError):
+        return default
+    return default if value is None else value
+
+
+def _contents_of(batch) -> Tuple[str, ...]:
+    """What a batch carries; one made before 058 carried the audio alone."""
+    asked = set(_get(batch, "contents", None) or ["audio"])
+    return tuple(c for c in CONTENTS if c in asked) or ("audio",)
+
+
 def _batch_json(b) -> Dict[str, Any]:
     def moment(v):
         return v.isoformat() if hasattr(v, "isoformat") else v
@@ -309,6 +358,7 @@ def _batch_json(b) -> Dict[str, Any]:
         "files_done": b["files_done"], "files_failed": b["files_failed"],
         "bytes_sent": b["bytes_sent"], "outcome": b["outcome"], "reason": b["reason"],
         "attempts": b["attempts"],
+        "contents": list(_contents_of(b)), "lab_only": bool(_get(b, "lab_only", False)),
         "url": f"/api/v2/dashboard/bulk/batches/{b['id']}/zip",
     }
 
@@ -344,14 +394,15 @@ async def preview(request: Request,
                   from_date: Optional[str] = Query(None, alias="from"),
                   to_date: Optional[str] = Query(None, alias="to"),
                   doctor: Optional[List[str]] = Query(None),
-                  size: int = 200):
+                  size: int = 200,
+                  lab_only: bool = False):
     """
     The selection as the person stands with it: how many files, how many they
     already have, what the next batch would be - and each doctor and day, so
     the page can offer them with their counts.
     """
     person = await _person(request)
-    sel = selection_of(hospital_id, from_date, to_date, doctor)
+    sel = selection_of(hospital_id, from_date, to_date, doctor, lab_only)
     await _may_select(person, sel)
     lim = limits_for(person.role)
     async with portal._pool().acquire() as conn:
@@ -394,8 +445,13 @@ async def preview(request: Request,
     return {
         "selection": {"hospital_id": sel.hospital_id, "from": sel.start.isoformat(),
                       "to": sel.end.isoformat(),
-                      "doctors": list(sel.doctors) if sel.doctors else None},
+                      "doctors": list(sel.doctors) if sel.doctors else None,
+                      "lab_only": sel.lab_only},
         "total": len(chosen), "downloaded": len(have), "remaining": len(left),
+        # 058: of the selection, how many have a prescription and lab results
+        "with_prescription": sum(1 for f in chosen if f["json_key"]),
+        "lab_finished": sum(1 for f in chosen if f["lab_job"]),
+        "lab_finished_remaining": sum(1 for f in left if f["lab_job"]),
         "bytes_total": sum(int(f["bytes"] or 0) for f in chosen),
         "bytes_remaining": sum(int(f["bytes"] or 0) for f in left),
         "doctors": sorted(by_doctor.values(), key=lambda d: d["doctor_id"]),
@@ -424,6 +480,10 @@ class BatchRequest(BaseModel):
     to_date: str = Field(..., alias="to")
     doctors: Optional[List[str]] = None
     size: int = Field(200, ge=1, le=10_000)
+    # 058: which of a recording's files the batch carries, and lab-finished only
+    contents: List[str] = Field(default_factory=lambda: list(CONTENTS), min_length=1,
+                                max_length=4)
+    lab_only: bool = False
 
 
 def _refuse(status: int, message: str):
@@ -444,7 +504,11 @@ async def create_batch(body: BatchRequest, request: Request):
     yet, up to the size asked for and what is left of their day.
     """
     person = await _person(request, write=True)
-    sel = selection_of(body.hospital_id, body.from_date, body.to_date, body.doctors)
+    contents = [c for c in CONTENTS if c in set(body.contents)]
+    if not contents or set(body.contents) - set(CONTENTS):
+        _refuse(400, "contents: choose from " + ", ".join(CONTENTS))
+    sel = selection_of(body.hospital_id, body.from_date, body.to_date, body.doctors,
+                       body.lab_only)
     await _may_select(person, sel)
     lim = limits_for(person.role)
     state = window_state(lim.window)
@@ -494,14 +558,14 @@ async def create_batch(body: BatchRequest, request: Request):
                 INSERT INTO portal_batches
                     (email, hospital_id, date_from, date_to, doctors, selection_key,
                      batch_no, first_no, last_no, selection_total, files, bytes_estimate,
-                     address)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                     address, contents, lab_only)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
                 RETURNING *
             """, person.email, sel.hospital_id, sel.start, sel.end,
                 list(sel.doctors) if sel.doctors else None, sel.key, batch_no,
                 have + 1, have + len(take), len(chosen), len(take),
                 sum(int(f["bytes"] or 0) for f in take),
-                request.client.host if request.client else None)
+                request.client.host if request.client else None, contents, sel.lab_only)
             await conn.executemany("""
                 INSERT INTO portal_batch_files (batch_id, position, session_id, part_no, object_key)
                 VALUES ($1, $2, $3, $4, $5)
@@ -510,7 +574,7 @@ async def create_batch(body: BatchRequest, request: Request):
     await api_v2._repo().audit(
         event_type="recordings.batch_prepared", actor_type="admin", actor_id=person.email,
         detail={"batch": batch["id"], "batch_no": batch_no, "files": len(take),
-                "selection": sel.describe(), "first_no": have + 1,
+                "selection": sel.describe(), "contents": contents, "first_no": have + 1,
                 "last_no": have + len(take), "of": len(chosen)})
     return _batch_json(batch)
 
@@ -558,40 +622,78 @@ def _clock(value) -> Tuple[int, int, int]:
     return value.hour, value.minute, value.second
 
 
-def entry_name(f: Dict[str, Any]) -> str:
-    """clinic/day/doctor/clinic_doctor_day_HHMM_session[_pN].wav - no patient id."""
+def _plain_name(object_key: str) -> str:
+    """`<stem>.v1.wav.enc` -> `<stem>.v1.wav`: the archive's file, unsealed."""
+    name = object_key.rsplit("/", 1)[-1]
+    return name[:-4] if name.endswith(".enc") else name
+
+
+def archive_folder(f: Dict[str, Any]) -> str:
+    """The recording's folder in the archive: clinic/doctor/day/visit (058)."""
     safe = downloads._SAFE_NAME
-    day = f["session_date"].isoformat()
-    h, m, _ = _clock(f["local_start"])
-    stem = "_".join(str(x) for x in (f["hospital_id"], f["doctor_id"], day,
-                                      f"{h:02d}{m:02d}", f["session_id"]) if x)
-    if f["part_no"] and (f["parts"] or 1) > 1:
-        stem += f"_p{f['part_no']}"
-    folder = "/".join(safe.sub("-", str(x))[:64] for x in (f["hospital_id"], day, f["doctor_id"]))
-    return f"{folder}/{safe.sub('-', stem)[:150]}.wav"
+    folder = (f.get("object_key") or "").rpartition("/")[0]
+    parts = [safe.sub("-", p)[:120] for p in folder.split("/") if p and p not in (".", "..")]
+    if parts and parts[0] == "copies":           # the older layout's prefix
+        parts = parts[1:]
+    if not parts:                                # never empty: clinic/day/doctor
+        parts = [safe.sub("-", str(x))[:64] for x in
+                 (f["hospital_id"], f["session_date"].isoformat(), f["doctor_id"]) if x]
+    return "/".join(parts)
+
+
+def archive_names(f: Dict[str, Any]) -> Dict[str, str]:
+    """Each file of a recording as the ZIP names it: exactly as in the archive."""
+    safe = downloads._SAFE_NAME
+    folder = archive_folder(f)
+    audio = safe.sub("-", _plain_name(f["object_key"]))[:200]
+    stem = safe.sub("-", f.get("stem") or audio.rsplit(".v", 1)[0])[:180]
+    run = f.get("lab_run") or 1
+    names = {"audio": f"{folder}/{audio}",
+             "transcript": f"{folder}/{stem}.v{run}.transcript.json",
+             "ner": f"{folder}/{stem}.v{run}.ner.json"}
+    if f.get("json_key"):
+        names["prescription"] = f"{folder}/{safe.sub('-', _plain_name(f['json_key']))[:200]}"
+    else:
+        names["prescription"] = f"{folder}/{stem}.v1.json"
+    return names
+
+
+def entry_name(f: Dict[str, Any]) -> str:
+    """The audio's name in the ZIP: its archive folder and file name (058)."""
+    return archive_names(f)["audio"]
 
 
 def readme(batch, sel: Selection, files: int) -> str:
+    contents = _contents_of(batch)
+    what = {"audio": "the consultation's audio (.wav)",
+            "prescription": "CMED's prescription, the clinical record (.json)",
+            "transcript": "the lab's transcript (.transcript.json)",
+            "ner": "the lab's medical entities, NER (.ner.json)"}
     return "\n".join([
         f"AIMScribe recordings - batch {batch['batch_no']} of this selection",
         "",
         f"Selection:   {sel.describe()}",
-        f"This batch:  files {batch['first_no']}-{batch['last_no']} of "
-        f"{batch['selection_total']} in the selection, oldest first ({files} files)",
+        f"This batch:  recordings {batch['first_no']}-{batch['last_no']} of "
+        f"{batch['selection_total']} in the selection, oldest first ({files} recordings)",
         f"Prepared for {batch['email']} on {datetime.now().astimezone():%Y-%m-%d %H:%M %Z}",
         "",
-        "Each .wav file is one patient's consultation, whole. Folders are",
-        "clinic / day / doctor. No file name carries a patient identifier: the",
-        "session_id in manifest.csv finds the recording in the database viewer.",
+        "Folders and file names are the archive's own:",
+        "    clinic / doctor / day / visit / <file name>",
+        "Each recording's folder holds:",
+        *[f"    - {what[c]}" for c in contents],
+        "A file the archive or the lab does not have yet is left out, and",
+        "manifest.csv says so.",
         "",
-        "manifest.csv lists every file with its SHA-256. To check one on Windows:",
+        "manifest.csv lists every recording: what arrived, and the audio's SHA-256.",
+        "To check an audio file on Windows:",
         "    certutil -hashfile <file>.wav SHA256",
         "",
-        "A file marked FAILED in manifest.csv did not arrive whole. It is not",
-        "counted as downloaded and comes again in your next batch.",
+        "A recording marked FAILED in manifest.csv did not arrive whole. It is",
+        "not counted as downloaded and comes again in your next batch.",
         "",
-        "These recordings are patients' consultations. Keep them only where your",
-        "ethics approval allows, and delete them when the study ends.",
+        "These are patients' consultations and records, and file names carry the",
+        "patient's ID. Keep them only where your ethics approval allows, and",
+        "delete them when the study ends.",
         "",
     ])
 
@@ -611,25 +713,28 @@ class _Pace:
             await asyncio.sleep(ahead)
 
 
-async def _open_copy(f: Dict[str, Any]):
-    """The archive worker's answer for one file, waiting while it is busy."""
-    store = api_v2._copy_bucket("audio")
+async def _open_copy(f: Dict[str, Any], kind: str = "audio"):
+    """The archive worker's answer for one file - the audio or (058) the
+    prescription JSON - waiting while it is busy."""
+    store = api_v2._copy_bucket(kind)
+    key = f["object_key"] if kind == "audio" else f["json_key"]
+    plain = f["plain_sha256"] if kind == "audio" else f["json_sha256"]
     expect: Dict[str, Any] = {
-        "session_id": f["session_id"], "kind": "audio",
+        "session_id": f["session_id"], "kind": kind,
         "stem_sha256": hashlib.sha256(f["stem"].encode("utf-8")).hexdigest()}
     if f["part_no"]:
         expect["part_no"] = f["part_no"]
     last = "the archive worker was busy"
     for _ in range(BUSY_TRIES):
         link = await asyncio.get_event_loop().run_in_executor(
-            None, store.get_presigned_download_url, f["object_key"], 300)
+            None, store.get_presigned_download_url, key, 300)
         client = downloads._client()
         try:
             answer = await client.send(client.build_request(
                 "POST", downloads._decrypt_url() + "/decrypt",
                 headers={"X-Worker-Key": os.getenv("AIMS_WORKER_KEY", "")},
                 json={"url": link, "expect": expect,
-                      "plain_sha256": bytes(f["plain_sha256"]).hex()}), stream=True)
+                      "plain_sha256": bytes(plain).hex()}), stream=True)
         except httpx.HTTPError as exc:
             await client.aclose()
             last = f"the archive worker could not be reached: {type(exc).__name__}"
@@ -660,7 +765,8 @@ async def _load_batch(conn, batch_id: int):
           FROM portal_batch_files bf WHERE bf.batch_id = $1 ORDER BY bf.position
     """, batch_id)
     sel = Selection(batch["hospital_id"], batch["date_from"], batch["date_to"],
-                    tuple(batch["doctors"]) if batch["doctors"] else None)
+                    tuple(batch["doctors"]) if batch["doctors"] else None,
+                    bool(_get(batch, "lab_only", False)))
     known = {(f["session_id"], f["part_no"]): f for f in await _files(conn, sel, any_doctor=True)}
     files = []
     for r in rows:
@@ -751,7 +857,8 @@ async def download_batch(batch_id: int, request: Request):
         return downloads._refusal(request, refused.status, refused.message)
 
     sel = Selection(batch["hospital_id"], batch["date_from"], batch["date_to"],
-                    tuple(batch["doctors"]) if batch["doctors"] else None)
+                    tuple(batch["doctors"]) if batch["doctors"] else None,
+                    bool(_get(batch, "lab_only", False)))
     await api_v2._repo().audit(
         event_type="recordings.batch_started", actor_type="admin", actor_id=person.email,
         detail={"batch": batch_id, "batch_no": batch["batch_no"], "files": len(files),
@@ -767,17 +874,42 @@ async def download_batch(batch_id: int, request: Request):
                                       "X-Content-Type-Options": "nosniff"})
 
 
+async def _lab_results(files: List[Dict[str, Any]]) -> Dict[Tuple[str, str], Any]:
+    """The lab's transcript and NER of the files' finished runs, kept in the database."""
+    jobs = sorted({f["lab_job"] for f in files if f.get("lab_job")})
+    if not jobs:
+        return {}
+    async with portal._pool().acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT job_id, kind, body FROM pipeline_results
+             WHERE job_id = ANY($1::text[]) AND kind IN ('transcript', 'ner')
+        """, jobs)
+    out: Dict[Tuple[str, str], Any] = {}
+    for r in rows:
+        body = r["body"]
+        out[(r["job_id"], r["kind"])] = json.loads(body) if isinstance(body, str) else body
+    return out
+
+
 async def _stream(batch, sel: Selection, files: List[Dict[str, Any]], lim: Limits):
     sink = _Sink()
     zf = zipfile.ZipFile(sink, "w", compression=zipfile.ZIP_STORED, allowZip64=True)
     pace = _Pace(lim.stream_bytes_per_second)
+    contents = _contents_of(batch)
     results: Dict[int, Tuple[str, str]] = {}      # position -> (status, note)
+    parts: Dict[int, Dict[str, str]] = {}         # position -> {kind: what happened}
     sent_bytes, finished, reason = 0, False, ""
     last_progress = time.monotonic()
+    lab = await _lab_results(files) if {"transcript", "ner"} & set(contents) else {}
 
-    async def progress(done: int, failed: int) -> None:
+    def counts() -> Tuple[int, int]:
+        return (sum(1 for s, _ in results.values() if s == "OK"),
+                sum(1 for s, _ in results.values() if s == "FAILED"))
+
+    async def progress() -> None:
         nonlocal last_progress
         last_progress = time.monotonic()
+        done, failed = counts()
         try:
             async with portal._pool().acquire() as conn:
                 await conn.execute("""
@@ -788,6 +920,43 @@ async def _stream(batch, sel: Selection, files: List[Dict[str, Any]], lim: Limit
         except Exception as exc:
             logger.warning("Could not record progress of batch %s: %s", batch["id"], exc)
 
+    def stamp(f) -> Tuple[int, int, int, int, int, int]:
+        day = f["session_date"]
+        h, m, s = _clock(f["local_start"])
+        return (max(day.year, 1980), day.month, day.day, h, m, s)
+
+    async def sealed(f, kind: str, name: str):
+        """Stream one sealed copy (audio or prescription) into the ZIP; yields chunks,
+        then records in parts[...] whether it arrived whole."""
+        nonlocal sent_bytes
+        client, answer, problem = await _open_copy(f, kind)
+        if answer is None:
+            parts[f["position"]][kind] = "FAILED: " + problem
+            return
+        size = int(answer.headers.get("content-length") or 0)
+        got = 0
+        info = zipfile.ZipInfo(name, stamp(f))
+        info.compress_type = zipfile.ZIP_STORED
+        try:
+            with zf.open(info, "w") as out:
+                async for block in answer.aiter_bytes():
+                    out.write(block)
+                    got += len(block)
+                    chunk = sink.take()
+                    sent_bytes += len(chunk)
+                    yield chunk
+                    await pace.after(len(chunk))
+                    if time.monotonic() - last_progress >= PROGRESS_EVERY:
+                        await progress()
+        finally:
+            await answer.aclose()
+            await client.aclose()
+        tail = sink.take()
+        sent_bytes += len(tail)
+        yield tail
+        parts[f["position"]][kind] = name if size and got == size else (
+            "FAILED: did not pass its check and was cut short; this copy is incomplete")
+
     try:
         zf.writestr(zipfile.ZipInfo("README.txt", time.localtime()[:6]),
                     readme(batch, sel, len(files)))
@@ -797,46 +966,38 @@ async def _stream(batch, sel: Selection, files: List[Dict[str, Any]], lim: Limit
                 results[f["position"]] = ("FAILED", "no longer in the selection as it was; "
                                                     "the next batch takes it as it is now")
                 continue
-            client, answer, problem = await _open_copy(f)
-            if answer is None:
-                results[f["position"]] = ("FAILED", problem)
-                await progress(sum(1 for s, _ in results.values() if s == "OK"),
-                               sum(1 for s, _ in results.values() if s == "FAILED"))
-                continue
-            size = int(answer.headers.get("content-length") or 0)
-            got = 0
-            day = f["session_date"]
-            h, m, s = _clock(f["local_start"])
-            info = zipfile.ZipInfo(entry_name(f), (max(day.year, 1980), day.month, day.day, h, m, s))
-            info.compress_type = zipfile.ZIP_STORED
-            try:
-                with zf.open(info, "w") as out:
-                    async for block in answer.aiter_bytes():
-                        out.write(block)
-                        got += len(block)
-                        chunk = sink.take()
-                        sent_bytes += len(chunk)
+            parts[f["position"]] = {}
+            names = archive_names(f)
+            if "audio" in contents:
+                async for chunk in sealed(f, "audio", names["audio"]):
+                    yield chunk
+            if "prescription" in contents:
+                if f.get("json_key"):
+                    async for chunk in sealed(f, "json", names["prescription"]):
                         yield chunk
-                        await pace.after(len(chunk))
-                        if time.monotonic() - last_progress >= PROGRESS_EVERY:
-                            await progress(sum(1 for s, _ in results.values() if s == "OK"),
-                                           sum(1 for s, _ in results.values() if s == "FAILED"))
-            finally:
-                await answer.aclose()
-                await client.aclose()
-            tail = sink.take()
-            sent_bytes += len(tail)
-            yield tail
-            if size and got == size:
-                results[f["position"]] = ("OK", "")
-            else:
-                results[f["position"]] = ("FAILED", "did not pass its check and was cut "
-                                                    "short; this copy is incomplete")
-            await progress(sum(1 for s, _ in results.values() if s == "OK"),
-                           sum(1 for s, _ in results.values() if s == "FAILED"))
+                    parts[f["position"]]["prescription"] = parts[f["position"]].pop("json")
+                else:
+                    parts[f["position"]]["prescription"] = "none yet"
+            for kind in ("transcript", "ner"):
+                if kind not in contents:
+                    continue
+                body = lab.get((f.get("lab_job"), kind)) if f.get("lab_job") else None
+                if body is None:
+                    parts[f["position"]][kind] = "none yet"
+                    continue
+                data = json.dumps(body, ensure_ascii=False, indent=1).encode("utf-8")
+                zf.writestr(zipfile.ZipInfo(names[kind], stamp(f)), data)
+                chunk = sink.take()
+                sent_bytes += len(chunk)
+                yield chunk
+                parts[f["position"]][kind] = names[kind]
+            bad = [f"{k}: {v[len('FAILED: '):]}" for k, v in parts[f["position"]].items()
+                   if v.startswith("FAILED")]
+            results[f["position"]] = ("FAILED", "; ".join(bad)) if bad else ("OK", "")
+            await progress()
 
         zf.writestr(zipfile.ZipInfo("manifest.csv", time.localtime()[:6]),
-                    manifest(files, results))
+                    manifest(files, results, parts, contents))
         zf.close()
         tail = sink.take()
         sent_bytes += len(tail)
@@ -850,20 +1011,35 @@ async def _stream(batch, sel: Selection, files: List[Dict[str, Any]], lim: Limit
             await _finish(batch, results, finished, sent_bytes, reason)
 
 
-def manifest(files: List[Dict[str, Any]], results: Dict[int, Tuple[str, str]]) -> str:
+def manifest(files: List[Dict[str, Any]], results: Dict[int, Tuple[str, str]],
+             parts: Optional[Dict[int, Dict[str, str]]] = None,
+             contents: Sequence[str] = ("audio",)) -> str:
+    """One line per recording: its folder, each file asked for (its name in the
+    ZIP, "none yet", "not asked for" or FAILED), and the audio's SHA-256."""
+    parts = parts or {}
     out = io.StringIO()
     w = csv.writer(out)
-    w.writerow(["no", "file", "status", "session_id", "part", "clinic", "doctor", "date",
-                "start", "minutes", "sha256", "note"])
+    w.writerow(["no", "status", "folder", "file", "prescription", "transcript", "ner",
+                "session_id", "part", "clinic", "doctor", "date", "start", "minutes",
+                "sha256", "note"])
     for f in files:
         status, note = results.get(f["position"], ("FAILED", "not reached"))
         if f.get("missing"):
-            w.writerow([f["position"], "", status, f["session_id"], f["part_no"],
-                        "", "", "", "", "", "", note])
+            w.writerow([f["position"], status, "", "", "", "", "", f["session_id"],
+                        f["part_no"], "", "", "", "", "", "", note])
             continue
+        got = parts.get(f["position"], {})
+
+        def cell(kind: str) -> str:
+            if kind not in contents:
+                return "not asked for"
+            return got.get(kind, "not reached")
+
         h, m, s = _clock(f["local_start"])
-        w.writerow([f["position"], entry_name(f), status, f["session_id"], f["part_no"],
-                    f["hospital_id"], f["doctor_id"], f["session_date"].isoformat(),
+        w.writerow([f["position"], status, archive_folder(f) + "/", cell("audio"),
+                    cell("prescription"), cell("transcript"), cell("ner"),
+                    f["session_id"], f["part_no"], f["hospital_id"], f["doctor_id"],
+                    f["session_date"].isoformat(),
                     f"{h:02d}:{m:02d}:{s:02d}" if f["local_start"] else "",
                     round(float(f["seconds"] or 0) / 60, 1),
                     bytes(f["plain_sha256"]).hex(), note])
@@ -909,4 +1085,5 @@ async def _finish(batch, results: Dict[int, Tuple[str, str]], finished: bool,
         logger.warning("Could not record the end of batch %s: %s", batch["id"], exc)
 
 
-__all__ = ["router", "hours", "window_state", "entry_name", "manifest", "limits_for"]
+__all__ = ["router", "hours", "window_state", "entry_name", "archive_names",
+           "archive_folder", "manifest", "limits_for", "CONTENTS"]

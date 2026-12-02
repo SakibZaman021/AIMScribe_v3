@@ -412,6 +412,48 @@ dialog::backdrop { background: rgba(8, 10, 12, .55); }
 .bgo { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
 .bgo button.primary { min-height: 40px; padding: 0 18px; font-weight: 650; }
 .bgo button[disabled] { opacity: .5; cursor: not-allowed; filter: none; }
+
+/* 2 Dec 2026: the Data & Lab page (datalab.py) */
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.steps { list-style: none; margin: 0 0 14px; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 4px;
+         align-items: center; font-size: 12px; font-weight: 600; counter-reset: step; }
+.steps li { counter-increment: step; display: inline-flex; align-items: center; gap: 6px;
+            padding: 3px 10px; border-radius: 999px; background: var(--quiet-bg); color: var(--quiet-ink); }
+.steps li::before { content: counter(step); font-variant-numeric: tabular-nums; opacity: .7; }
+.steps li + li { margin-left: 18px; position: relative; }
+.steps li + li::after { content: "92"; position: absolute; left: -15px; color: var(--muted); font-weight: 400; }
+.steps li.s-info { background: var(--info-bg); color: var(--info-ink); }
+.steps li.s-good { background: var(--good-bg); color: var(--good-ink); }
+.labcards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.labcard { border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; display: grid; gap: 10px; }
+.labcard .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.labcard h4 { margin: 0; font-size: 14.5px; font-weight: 650; }
+.labcard .nums { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.labcard .nums b { display: block; font-size: 22px; font-weight: 650; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.labcard .nums small { color: var(--muted); font-size: 11.5px; }
+.labcard .nums .good b { color: var(--good-ink); }
+.labcard .nums .warn b { color: var(--warn-ink); }
+.labcard .nums .bad b { color: var(--bad-ink); }
+.labcard .foot { font-size: 12.5px; color: var(--ink-2); }
+.labcard.lab { background: var(--ink); color: #e9ecef; border-color: var(--ink); }
+.labcard.lab h4 { color: #ffffff; }
+.labcard.lab .foot { color: #c4cad1; }
+.labcard.lab .nums small { color: #9aa3ae; }
+.labcard .bar { height: 6px; border-radius: 4px; background: var(--surface-3); overflow: hidden; display: flex; }
+.labcard .bar i { display: block; height: 100%; }
+.labcard .bar i.done { background: var(--good); }
+.labcard .bar i.wait { background: #f2c27a; }
+.bcontents { border: 0; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; }
+.bcontents legend { font-size: 12px; font-weight: 600; color: var(--ink-2); margin-bottom: 6px; padding: 0; }
+.bcontents label { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px;
+                   border: 1px solid var(--line); border-radius: var(--radius-s); font-size: 13px; cursor: pointer; }
+.bcontents label small { color: var(--muted); }
+.bcontents label.bonly { border-style: dashed; }
+.bcontents input { accent-color: var(--accent); width: 16px; height: 16px; }
+.lrfind { margin-left: 8px; }
+.lrfind input { min-width: 240px; }
+.lrfoot { display: flex; align-items: center; gap: 12px; justify-content: space-between; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
 .bhead label, #bEveryoneLabel { display: inline-flex; align-items: center; gap: 6px; }
 .chip[aria-pressed="true"] .hint { color: inherit; opacity: .8; }
 

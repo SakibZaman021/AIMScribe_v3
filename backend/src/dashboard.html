@@ -37,7 +37,7 @@
     <a href="#pcs" data-view="pcs"><span class="ico ico-pc" aria-hidden="true"></span><span class="label">PCs</span><b class="badge" id="badge-pcs" hidden></b></a>
     <a href="#shift" data-view="shift" id="navShift" hidden><span class="ico ico-people" aria-hidden="true"></span><span class="label">My shift</span><b class="badge" id="badge-shift" hidden></b></a>
     <a href="#watch" data-view="watch" id="navWatch" hidden><span class="ico ico-people" aria-hidden="true"></span><span class="label">My alerts</span></a>
-    <a href="#downloads" data-view="downloads" id="navDownloads" hidden><span class="ico ico-dl" aria-hidden="true"></span><span class="label">Downloads</span></a>
+    <a href="#downloads" data-view="downloads" id="navDownloads" hidden><span class="ico ico-dl" aria-hidden="true"></span><span class="label">Data &amp; Lab</span></a>
     <a href="#cmed" data-view="cmed" id="navCmed" hidden><span class="ico ico-pc" aria-hidden="true"></span><span class="label">CMED</span></a>
     <a href="#people" data-view="people" id="navPeople" hidden><span class="ico ico-people" aria-hidden="true"></span><span class="label">People</span></a>
   </nav>
@@ -344,18 +344,40 @@
       </section>
     </section>
 
-    <section class="view" data-view="downloads" aria-label="Downloads" hidden>
+    <section class="view" data-view="downloads" aria-label="Data and Lab" hidden>
+      <!-- 2 Dec 2026: the Data & Lab page - what reached the lab and came back (datalab.py) -->
+      <section class="panel" aria-labelledby="h-lab" id="labPanel" hidden>
+        <div class="head wrap"><h3 id="h-lab">Your hospitals and the lab</h3>
+          <button type="button" class="q" aria-label="About the lab" data-tip="Every confirmed recording goes to the lab (Rahat's transcript and NER) as soon as it is archived. Recordings archived before 2 Dec go at night, 21:00-06:00. The lab's files are put in each recording's archive folder, next to the audio and CMED's prescription.">?</button>
+          <span class="hint" id="labHint"></span></div>
+        <div class="body">
+          <ol class="steps" aria-label="Every recording moves through these steps">
+            <li>Recorded</li><li>Confirmed by CMED</li><li>Archived: audio + prescription</li>
+            <li class="s-info">At the lab</li><li class="s-good">Transcript + NER filed</li>
+            <li class="s-good">Downloaded by you</li>
+          </ol>
+          <div class="labcards" id="labCards" role="status"></div>
+        </div>
+      </section>
       <section class="panel" aria-labelledby="h-bulk" id="bulkPanel" hidden>
-        <div class="head wrap"><h3 id="h-bulk">Download in batches</h3>
-          <button type="button" class="q" aria-label="About batches" data-tip="Pick a clinic, days and doctors. Each batch is the next files of that selection you do not have yet, oldest first, in one ZIP. A batch that breaks off, or a file that fails its check, is simply in your next batch: nothing is repeated and nothing is skipped.">?</button>
+        <div class="head wrap"><h3 id="h-bulk">Download in bulk</h3>
+          <button type="button" class="q" aria-label="About batches" data-tip="Pick a clinic, days and doctors. Each batch is the next recordings of that selection you do not have yet, oldest first, in one ZIP laid out exactly like the archive: clinic / doctor / day / visit. A batch that breaks off, or a file that fails its check, is simply in your next batch: nothing is repeated and nothing is skipped.">?</button>
           <span class="hint" id="bulkHint"></span></div>
         <div class="body bulk">
           <div class="bulkform">
             <label class="field col"><span>Clinic</span> <select id="bClinic"></select></label>
             <label class="field col"><span>From</span> <input type="date" id="bFrom"></label>
             <label class="field col"><span>To</span> <input type="date" id="bTo"></label>
-            <label class="field col"><span>Files per batch</span> <select id="bSize"></select></label>
+            <label class="field col"><span>Recordings per batch</span> <select id="bSize"></select></label>
           </div>
+          <fieldset class="bcontents" id="bContents">
+            <legend>In each recording's folder</legend>
+            <label><input type="checkbox" name="bContent" value="audio" checked> Audio <small>.wav</small></label>
+            <label><input type="checkbox" name="bContent" value="prescription" checked> Prescription <small>.json</small></label>
+            <label><input type="checkbox" name="bContent" value="transcript" checked> Transcript <small>.json</small></label>
+            <label><input type="checkbox" name="bContent" value="ner" checked> NER <small>.json</small></label>
+            <label class="bonly"><input type="checkbox" id="bLabOnly"> Only recordings the lab has finished</label>
+          </fieldset>
           <div class="bdocs">
             <div class="group-title">Doctors <button type="button" class="chip" id="bAll">All doctors</button></div>
             <div class="chips small" id="bDoctors" role="group" aria-label="Doctors in this selection"></div>
@@ -367,8 +389,26 @@
           </div>
         </div>
       </section>
+      <section class="panel" aria-labelledby="h-lrecs" id="labRecsPanel" hidden>
+        <div class="head wrap"><h3 id="h-lrecs">Recordings and their files</h3>
+          <div class="chips small seg" id="lrState" role="group" aria-label="Show">
+            <button type="button" class="chip" data-state="all" aria-pressed="true">All</button>
+            <button type="button" class="chip" data-state="finished" aria-pressed="false">Lab finished</button>
+            <button type="button" class="chip" data-state="at_lab" aria-pressed="false">At the lab</button>
+            <button type="button" class="chip" data-state="waiting" aria-pressed="false">Waiting</button>
+            <button type="button" class="chip" data-state="failed" aria-pressed="false">Failed</button>
+            <button type="button" class="chip" data-state="not_archived" aria-pressed="false">Not archived</button>
+            <button type="button" class="chip" data-state="not_mine" aria-pressed="false">Not downloaded by me</button>
+          </div>
+          <label class="field lrfind"><span class="sr">Find a patient, visit or doctor ID</span>
+            <input type="search" id="lrFind" placeholder="Find a patient, visit or doctor ID" maxlength="80"></label>
+        </div>
+        <div class="scroll"><div id="lrTable"></div></div>
+        <div class="body lrfoot"><span class="hint" id="lrMsg" role="status"></span>
+          <button type="button" class="chip" id="lrMore" hidden>Show more</button></div>
+      </section>
       <section class="panel" aria-labelledby="h-batches" id="batchesPanel" hidden>
-        <div class="head wrap"><h3 id="h-batches">Batches</h3>
+        <div class="head wrap"><h3 id="h-batches">Your downloads</h3>
           <label class="hint" id="bEveryoneLabel" hidden><input type="checkbox" id="bEveryone"> Everyone's</label></div>
         <div class="scroll short"><div id="bBatches"></div></div>
       </section>

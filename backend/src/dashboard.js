@@ -344,7 +344,7 @@ const VIEWS = {
   patient: ["Patients", "One patient's visits, newest first: demographics, prescriptions and recordings", false],
   shift: ["My shift", "Your shift, and the alerts mailed to you", false],
   watch: ["My alerts", "The hospitals you look after: alerts, and the evening report", false],
-  downloads: ["Downloads", "Recordings in numbered batches, one ZIP each", false],
+  downloads: ["Data & Lab", "What reached the lab and came back, and every file of your hospitals in bulk", false],
   cmed: ["CMED", "CMED's EHR addresses and the key each hospital signs with", false],
   people: ["People", "Who may sign in, and their database logins", false],
 };
@@ -2561,7 +2561,13 @@ async function bulkCall(method, path, params, body) {
 
 function bulkSelection() {
   return { hospital_id: $("bClinic").value, from: $("bFrom").value, to: $("bTo").value,
-           doctor: BULK_DOCTORS || [], size: $("bSize").value || 200 };
+           doctor: BULK_DOCTORS || [], size: $("bSize").value || 200,
+           lab_only: $("bLabOnly").checked ? "true" : "" };
+}
+
+/* 058: which of a recording's files each batch carries. */
+function bulkContents() {
+  return Array.from(document.querySelectorAll('input[name="bContent"]:checked')).map((x) => x.value);
 }
 
 function bulkSoon(ms) { clearTimeout(bulkTimer); bulkTimer = setTimeout(loadBulk, ms || 250); }
@@ -2606,6 +2612,8 @@ function drawBulk(d) {
       + `<div><b>${num(d.total)}</b><small>files in this selection · ${size(d.bytes_total)}</small></div>`
       + `<div class="good"><b>${num(d.downloaded)}</b><small>already downloaded by you</small></div>`
       + `<div class="info"><b>${num(d.remaining)}</b><small>left · about ${size(d.bytes_remaining)}</small></div>`
+      + (d.lab_finished != null ? `<div><b>${num(d.lab_finished)}</b><small>with transcript + NER from the lab</small></div>`
+        + `<div><b>${num(d.with_prescription)}</b><small>with CMED's prescription</small></div>` : "")
       + `</div><div class="meter" title="${pct}% downloaded"><i data-pct="${pct}"></i></div>`
       + `<div class="bdays">${d.days.map((y) => `<span>${esc(shortDay(y.date))}: <b>${num(y.files)}</b>`
         + (y.downloaded ? ` <span class="hint">(${num(y.downloaded)} yours)</span>` : "") + `</span>`).join("")}</div>`
@@ -2623,9 +2631,11 @@ function drawBulk(d) {
   else if (!d.remaining) reason = `You have all ${num(d.total)} files of this selection.`;
   else if (lim.left_today === 0) reason = `You have taken today's ${num(lim.daily_files)} files.`
     + (lim.frees_at ? ` More from ${when(lim.frees_at)}.` : "");
+  else if (!bulkContents().length) reason = "Tick at least one kind of file.";
   go.disabled = !!reason || !d.next;
   go.textContent = d.next
-    ? `Download batch ${d.next.batch_no} · files ${num(d.next.first_no)}–${num(d.next.last_no)} of ${num(d.total)} · about ${size(d.next.bytes)}`
+    ? `Download batch ${d.next.batch_no} · recordings ${num(d.next.first_no)}–${num(d.next.last_no)} of ${num(d.total)}`
+      + (bulkContents().includes("audio") ? ` · about ${size(d.next.bytes)}` : "")
     : "Download next batch";
   $("bMsg").textContent = reason;
   $("bulkHint").textContent = lim.daily_files != null
@@ -2648,6 +2658,8 @@ $("bAll").addEventListener("click", () => { BULK_DOCTORS = null; bulkSoon(0); })
   bulkSoon(0);
 }));
 $("bSize").addEventListener("change", () => bulkSoon(0));
+$("bLabOnly").addEventListener("change", () => bulkSoon(0));
+$("bContents").addEventListener("change", (e) => { if (e.target.name === "bContent" && BULK) drawBulk(BULK); });
 
 $("bGo").addEventListener("click", async () => {
   const go = $("bGo");
@@ -2657,7 +2669,8 @@ $("bGo").addEventListener("click", async () => {
     const s = bulkSelection();
     const batch = await bulkCall("POST", "/batches", null, {
       hospital_id: s.hospital_id || null, from: s.from, to: s.to,
-      doctors: BULK_DOCTORS, size: Number(s.size) });
+      doctors: BULK_DOCTORS, size: Number(s.size),
+      contents: bulkContents(), lab_only: $("bLabOnly").checked });
     startZip(batch);
   } catch (err) {
     $("bMsg").textContent = `Not started: ${err.message}`;
@@ -2719,13 +2732,16 @@ function drawBatches(list) {
     + list.map((b) => {
       const docs = b.doctors ? (b.doctors.length > 3 ? `${b.doctors.length} doctors` : b.doctors.join(", ")) : "all doctors";
       const days = b.from === b.to ? shortDay(b.from) : `${shortDay(b.from)} – ${shortDay(b.to)}`;
+      const what = (b.contents || ["audio"]).map((c) => CONTENT_NAMES[c] || c).join(" · ")
+        + (b.lab_only ? " · lab finished only" : "");
       const mine = !PORTAL || b.email === PORTAL.email;
       const again = !mine || b.outcome === "started" ? ""
         : `<button type="button" class="chip" data-again="${b.id}">${b.outcome === "completed" ? "Download again" : "Try again"}</button>`;
       return `<tr class="${b.outcome === "failed" ? "row-bad" : ""}">`
         + td("Batch", `<b>${num(b.batch_no)}</b><span class="sub2">files ${num(b.first_no)}–${num(b.last_no)} of ${num(b.selection_total)}</span>`)
         + (everyone ? td("Who", esc(b.email)) : "")
-        + td("Selection", `${esc(clinicName(b.hospital_id) || "All clinics")}<span class="sub2">${esc(days)} · ${esc(docs)}</span>`, "wrap")
+        + td("Selection", `${esc(clinicName(b.hospital_id) || "All clinics")}<span class="sub2">${esc(days)} · ${esc(docs)}</span>`
+          + `<span class="sub2">${esc(what)}</span>`, "wrap")
         + td("Files", num(b.files), "num")
         + td("Size", size(b.bytes_sent || b.bytes_estimate), "num")
         + td("Started", esc(when(b.started_at || b.created_at)))
@@ -2953,6 +2969,150 @@ document.querySelectorAll("[data-csv]").forEach((b) => b.addEventListener("click
   downloadCsv({ table: b.dataset.csv, from, to, hospital_id: $("csvClinic").value }, b, $("csvMsg"));
 }));
 
+
+/* ============================================================
+   2 Dec 2026: the Data & Lab page (datalab.py) - each hospital and the lab,
+   and every recording's steps with its exact archive folder.
+   ============================================================ */
+const CONTENT_NAMES = { audio: "audio", prescription: "prescription", transcript: "transcript", ner: "NER" };
+const LAB_STEP = {
+  finished: ["good", "Transcript + NER"], at_lab: ["info", "At the lab"], waiting: ["warn", "Waiting"],
+  queued: ["warn", "Queued"], old: ["quiet", "Old · goes at night"], failed: ["bad", "Failed"],
+  archiving: ["quiet", "Being archived"], not_confirmed: ["warn", "Not confirmed by CMED"],
+};
+let LR_STATE = "all";
+let LR_OFFSET = 0;
+let LR_ROWS = [];
+let lrSeq = 0;
+let lrTimer = 0;
+
+async function labCall(path, params) {
+  const query = new URLSearchParams();
+  Object.entries(params || {}).forEach(([k, v]) => { if (v !== "" && v != null) query.append(k, v); });
+  const response = await fetch(`/api/v2/dashboard/lab${path}?${query}`, { headers: portalHeaders() });
+  if (response.status === 401) { window.location.href = "/auth/login?next=/dashboard"; throw new Error("Signed out."); }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.detail || `Server error ${response.status}`);
+  return data;
+}
+
+async function loadLab() {
+  try {
+    const d = await labCall("/summary", { hospital_id: $("bClinic").value });
+    drawLab(d);
+  } catch (err) {
+    $("labCards").innerHTML = empty("Could not load the lab", err.message);
+  }
+}
+
+function drawLab(d) {
+  const L = d.lab;
+  const cards = (d.hospitals || []).map((h) => {
+    const atLab = h.at_lab || 0;
+    const todayAll = (h.transcribed_today || 0) + atLab;
+    const pct = todayAll ? Math.round(((h.transcribed_today || 0) / todayAll) * 100) : 0;
+    const state = h.failed ? tag("bad", `${num(h.failed)} failed`)
+      : atLab > 200 ? tag("warn", "Lab behind") : tag("good", "Lab keeping up");
+    return `<article class="labcard"><div class="top"><h4>${esc(clinicName(h.hospital_id) || h.hospital_id)}</h4>${state}</div>`
+      + `<div class="nums">`
+      + `<div><b>${num(h.archived_today)}</b><small>archived today</small></div>`
+      + `<div class="good"><b>${num(h.transcribed_today)}</b><small>transcribed today</small></div>`
+      + `<div class="warn"><b>${num(atLab)}</b><small>at the lab</small></div>`
+      + `<div class="${h.failed ? "bad" : ""}"><b>${num(h.failed)}</b><small>failed</small></div>`
+      + `</div><div class="bar" title="${pct}% of today's work done"><i class="done" data-pct="${pct}"></i><i class="wait" data-pct="${100 - pct}"></i></div>`
+      + `<div class="foot">Not downloaded by you: <b>${num(h.not_downloaded_by_you)}</b> finished`
+      + (h.old_waiting ? ` · older recordings waiting for night: <b>${num(h.old_waiting)}</b>` : "")
+      + `</div></article>`;
+  });
+  const words = { working: "Working", idle: "Idle", stopped: "Not calling", none: "Not set up" };
+  const tone = { working: "good", idle: "quiet", stopped: "bad", none: "quiet" };
+  cards.push(`<article class="labcard lab"><div class="top"><h4>The lab (transcript + NER)</h4>${tag(tone[L.state] || "quiet", words[L.state] || L.state)}</div>`
+    + `<div class="nums"><div><b>${num(L.working_now)}</b><small>working now</small></div>`
+    + `<div><b>${num(L.done_last_hour)}</b><small>done in the last hour</small></div>`
+    + `<div><b>${num(L.waiting)}</b><small>waiting</small></div>`
+    + `<div><b>${num(L.failed_today)}</b><small>failed today</small></div></div>`
+    + `<div class="foot">Last call ${L.last_call ? esc(when(L.last_call)) : "never"}. If it stops for 30 minutes while recordings wait, the admins are told.</div></article>`);
+  $("labCards").innerHTML = cards.join("");
+  $("labCards").querySelectorAll(".bar i").forEach((bar) => { bar.style.width = `${bar.dataset.pct}%`; });
+  $("labHint").textContent = d.you && d.you.hospitals ? `Your hospitals: ${d.you.hospitals.map((x) => clinicName(x) || x).join(", ")}` : "Admin: every hospital";
+}
+
+function lrSoon(ms) { clearTimeout(lrTimer); lrTimer = setTimeout(() => loadLabRecs(true), ms || 250); }
+
+async function loadLabRecs(reset) {
+  const seq = ++lrSeq;
+  if (reset) { LR_OFFSET = 0; LR_ROWS = []; }
+  $("lrMsg").textContent = "Loading…";
+  try {
+    const d = await labCall("/recordings", {
+      hospital_id: $("bClinic").value, from: $("bFrom").value, to: $("bTo").value,
+      state: LR_STATE, find: $("lrFind").value.trim(), limit: 100, offset: LR_OFFSET });
+    if (seq !== lrSeq) return;
+    LR_ROWS = LR_ROWS.concat(d.recordings || []);
+    LR_OFFSET = LR_ROWS.length;
+    drawLabRecs(d.total);
+  } catch (err) {
+    if (seq !== lrSeq) return;
+    $("lrTable").innerHTML = empty("Could not load the recordings", err.message);
+    $("lrMsg").textContent = "";
+  }
+}
+
+function drawLabRecs(total) {
+  if (!LR_ROWS.length) {
+    $("lrTable").innerHTML = empty("No recordings here", "Change the clinic, the days or what to show.", true);
+    $("lrMsg").textContent = "";
+    $("lrMore").hidden = true;
+    return;
+  }
+  const yes = (ok, text) => ok ? tag("good", text) : tag("quiet", "not yet");
+  $("lrTable").innerHTML = `<table><thead><tr><th>Visit</th><th>Doctor</th><th>Recorded</th><th>Audio</th>`
+    + `<th>Prescription</th><th>Lab</th><th class="num">Transcript</th><th class="num">NER</th><th>You</th><th></th></tr></thead><tbody>`
+    + LR_ROWS.map((r, i) => {
+      const [tone, text] = LAB_STEP[r.lab] || ["quiet", r.lab];
+      return `<tr class="${r.lab === "failed" ? "row-bad" : ""}">`
+        + td("Visit", `<span class="mono">${esc(r.visit || r.session_id)}</span>`)
+        + td("Doctor", esc(r.doctor_id || ""))
+        + td("Recorded", `${esc(shortDay(r.date))}${r.start ? ` <span class="hint">${esc(r.start)}</span>` : ""}`)
+        + td("Audio", r.archived ? tag("good", "archived") : tag(r.confirmed ? "quiet" : "warn", r.confirmed ? "copying" : "not confirmed"))
+        + td("Prescription", yes(r.prescription, "from CMED"))
+        + td("Lab", tag(tone, text, r.done_at ? `Done ${when(r.done_at)}` : ""))
+        + td("Transcript", r.transcript_chars != null ? `${num(r.transcript_chars)} chars` : "—", "num")
+        + td("NER", r.ner_entities != null ? `${num(r.ner_entities)} items` : "—", "num")
+        + td("You", r.downloaded_by_you ? tag("good", "downloaded") : tag("quiet", "not yet"))
+        + td("", r.folder ? `<button type="button" class="chip" data-copy="${i}" title="${esc(r.folder)}">Copy folder</button>` : "")
+        + `</tr>`;
+    }).join("") + `</tbody></table>`;
+  $("lrMsg").textContent = `${num(LR_ROWS.length)} of ${num(total)} shown`;
+  $("lrMore").hidden = LR_ROWS.length >= total;
+}
+
+$("lrState").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-state]");
+  if (!b) return;
+  LR_STATE = b.dataset.state;
+  $("lrState").querySelectorAll("[data-state]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+  lrSoon(0);
+});
+$("lrFind").addEventListener("input", () => lrSoon(400));
+$("lrMore").addEventListener("click", () => loadLabRecs(false));
+$("lrTable").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-copy]");
+  if (!b) return;
+  const r = LR_ROWS[Number(b.dataset.copy)];
+  try {
+    await navigator.clipboard.writeText(r.folder);
+    b.textContent = "Copied";
+  } catch {
+    b.textContent = "Select it";
+    window.prompt("The archive folder:", r.folder);
+  }
+  setTimeout(() => { b.textContent = "Copy folder"; }, 2000);
+});
+["bClinic", "bFrom", "bTo"].forEach((id) => $(id).addEventListener("change", () => {
+  if (!$("labPanel").hidden) { loadLab(); lrSoon(0); }
+}));
+
 function startBulk() {
   $("bulkPanel").hidden = false;
   $("batchesPanel").hidden = false;
@@ -2969,6 +3129,13 @@ function startBulk() {
   $("bFrom").value = $("from").value;
   $("bTo").value = $("to").value;
   loadBulk();
+  // 2 Dec 2026: the lab and each recording's files - admins and researchers.
+  if (PORTAL.role === "admin" || PORTAL.role === "researcher") {
+    $("labPanel").hidden = false;
+    $("labRecsPanel").hidden = false;
+    loadLab();
+    loadLabRecs(true);
+  }
 }
 
 async function start() {
