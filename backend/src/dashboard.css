@@ -415,18 +415,36 @@ dialog::backdrop { background: rgba(8, 10, 12, .55); }
 
 /* 2 Dec 2026: the Data & Lab page (datalab.py) */
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.steps { list-style: none; margin: 0 0 14px; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 4px;
-         align-items: center; font-size: 12px; font-weight: 600; counter-reset: step; }
-.steps li { counter-increment: step; display: inline-flex; align-items: center; gap: 6px;
-            padding: 3px 10px; border-radius: 999px; background: var(--quiet-bg); color: var(--quiet-ink); }
-.steps li::before { content: counter(step); font-variant-numeric: tabular-nums; opacity: .7; }
-.steps li + li { margin-left: 18px; position: relative; }
-.steps li + li::after { content: "92"; position: absolute; left: -15px; color: var(--muted); font-weight: 400; }
-.steps li.s-info { background: var(--info-bg); color: var(--info-ink); }
-.steps li.s-good { background: var(--good-bg); color: var(--good-ink); }
+/* The step line: a connected stepper on a grid - nothing positioned over a
+   neighbour. Grey: the clinic and the archive; blue: the lab; green: done. */
+.stepper { list-style: none; margin: 2px 0 18px; padding: 0; display: grid;
+           grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.stepper .st { position: relative; display: flex; flex-direction: column; align-items: center;
+               gap: 7px; padding: 0 6px; text-align: center; font-size: 12.5px; font-weight: 600;
+               color: var(--ink-2); line-height: 1.3; }
+.stepper .st::before { content: ""; position: absolute; top: 13px; height: 2px; border-radius: 1px;
+                       left: calc(-50% + 18px); right: calc(50% + 18px); background: var(--line); }
+.stepper .st:first-child::before { display: none; }
+.st-dot { position: relative; z-index: 1; width: 28px; height: 28px; border-radius: 50%; flex: none;
+          display: inline-flex; align-items: center; justify-content: center; font-size: 12.5px;
+          font-weight: 700; font-variant-numeric: tabular-nums; background: var(--surface-2);
+          color: var(--ink-2); border: 1px solid var(--line); }
+.st-info .st-dot { background: var(--info-bg); color: var(--info-ink);
+                   border-color: color-mix(in srgb, var(--info) 45%, transparent); }
+.st-info::before { background: color-mix(in srgb, var(--info) 45%, var(--line)); }
+.st-info .st-label { color: var(--info-ink); }
+.st-good .st-dot { background: var(--good-bg); color: var(--good-ink);
+                   border-color: color-mix(in srgb, var(--good) 45%, transparent); }
+.st-good::before { background: color-mix(in srgb, var(--good) 50%, var(--line)); }
+.st-good .st-label { color: var(--good-ink); }
+@media (max-width: 760px) {
+  .stepper { grid-template-columns: minmax(0, 1fr); row-gap: 10px; }
+  .stepper .st { flex-direction: row; text-align: left; gap: 10px; padding: 0; }
+  .stepper .st::before { left: 13px; right: auto; top: -11px; width: 2px; height: 12px; }
+}
 .labcards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
 .labcard { border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; display: grid; gap: 10px; }
-.labcard .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.labcard .lc-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .labcard h4 { margin: 0; font-size: 14.5px; font-weight: 650; }
 .labcard .nums { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .labcard .nums b { display: block; font-size: 22px; font-weight: 650; line-height: 1.1; font-variant-numeric: tabular-nums; }
@@ -434,19 +452,29 @@ dialog::backdrop { background: rgba(8, 10, 12, .55); }
 .labcard .nums .good b { color: var(--good-ink); }
 .labcard .nums .warn b { color: var(--warn-ink); }
 .labcard .nums .bad b { color: var(--bad-ink); }
-.labcard .foot { font-size: 12.5px; color: var(--ink-2); }
-.labcard .bar { height: 6px; border-radius: 4px; background: var(--surface-3); overflow: hidden; display: flex; }
-.labcard .bar i { display: block; height: 100%; }
-.labcard .bar i.done { background: var(--good); }
-.labcard .bar i.wait { background: #f2c27a; }
+.labcard .lc-foot { font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+.labcard .lc-foot b { color: var(--ink-2); }
+.labcard .lc-bar { height: 6px; border-radius: 4px; background: var(--surface-3); overflow: hidden;
+                   display: flex; gap: 2px; }
+.labcard .lc-bar i { display: block; height: 100%; }
+.labcard .lc-bar i.done { background: var(--good); }
+.labcard .lc-bar i.wait { background: color-mix(in srgb, var(--warn) 55%, var(--surface)); }
 .bcontents { border: 0; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; }
 .bcontents legend { font-size: 12px; font-weight: 600; color: var(--ink-2); margin-bottom: 6px; padding: 0; }
 .bcontents label { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px;
                    border: 1px solid var(--line); border-radius: var(--radius-s); font-size: 13px; cursor: pointer; }
 .bcontents label small { color: var(--muted); }
+.bcontents label:has(input:checked) { border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+                                     background: var(--accent-soft); color: var(--accent-ink); }
+.bcontents label:has(input:focus-visible) { box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus) 35%, transparent); }
 .bcontents label.bonly { border-style: dashed; }
 .bcontents input { accent-color: var(--accent); width: 16px; height: 16px; }
 .lrfind { margin-left: 8px; }
+/* the recordings table: one cell, a main line and a second line */
+.lr-main { font-weight: 600; }
+.lr-sub { display: block; color: var(--muted); font-size: 11.5px; margin-top: 3px; }
+.lr-files { display: flex; flex-wrap: wrap; gap: 4px; }
+.lr-you { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .lrfind input { min-width: 240px; }
 .lrfoot { display: flex; align-items: center; gap: 12px; justify-content: space-between; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }

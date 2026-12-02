@@ -2727,7 +2727,7 @@ function drawBatches(list) {
   }
   const everyone = $("bEveryone").checked;
   $("bBatches").innerHTML = `<table><thead><tr><th>Batch</th>${everyone ? "<th>Who</th>" : ""}`
-    + `<th>Selection</th><th class="num">Files</th><th class="num">Size</th><th>Started</th>`
+    + `<th>Selection</th><th class="num">Files</th><th>Started</th>`
     + `<th>Status</th><th></th></tr></thead><tbody>`
     + list.map((b) => {
       const docs = b.doctors ? (b.doctors.length > 3 ? `${b.doctors.length} doctors` : b.doctors.join(", ")) : "all doctors";
@@ -2742,8 +2742,7 @@ function drawBatches(list) {
         + (everyone ? td("Who", esc(b.email)) : "")
         + td("Selection", `${esc(clinicName(b.hospital_id) || "All clinics")}<span class="sub2">${esc(days)} · ${esc(docs)}</span>`
           + `<span class="sub2">${esc(what)}</span>`, "wrap")
-        + td("Files", num(b.files), "num")
-        + td("Size", size(b.bytes_sent || b.bytes_estimate), "num")
+        + td("Files", `${num(b.files)}<span class="sub2">${size(b.bytes_sent || b.bytes_estimate)}</span>`, "num")
         + td("Started", esc(when(b.started_at || b.created_at)))
         + td("Status", `<span class="tags">${batchStatus(b)}</span>`)
         + td("", again)
@@ -3012,19 +3011,19 @@ function drawLab(d) {
     const pct = todayAll ? Math.round(((h.transcribed_today || 0) / todayAll) * 100) : 0;
     const state = h.failed ? tag("bad", `${num(h.failed)} failed`)
       : atLab > 200 ? tag("warn", "Lab behind") : tag("good", "Lab keeping up");
-    return `<article class="labcard"><div class="top"><h4>${esc(clinicName(h.hospital_id) || h.hospital_id)}</h4>${state}</div>`
+    return `<article class="labcard"><div class="lc-head"><h4>${esc(clinicName(h.hospital_id) || h.hospital_id)}</h4>${state}</div>`
       + `<div class="nums">`
       + `<div><b>${num(h.archived_today)}</b><small>archived today</small></div>`
       + `<div class="good"><b>${num(h.transcribed_today)}</b><small>transcribed today</small></div>`
       + `<div class="warn"><b>${num(atLab)}</b><small>at the lab</small></div>`
       + `<div class="${h.failed ? "bad" : ""}"><b>${num(h.failed)}</b><small>failed</small></div>`
-      + `</div><div class="bar" title="${pct}% of today's work done"><i class="done" data-pct="${pct}"></i><i class="wait" data-pct="${100 - pct}"></i></div>`
-      + `<div class="foot">Not downloaded by you: <b>${num(h.not_downloaded_by_you)}</b> finished`
+      + `</div><div class="lc-bar" title="${pct}% of today's work done"><i class="done" data-pct="${pct}"></i><i class="wait" data-pct="${100 - pct}"></i></div>`
+      + `<div class="lc-foot">Not downloaded by you: <b>${num(h.not_downloaded_by_you)}</b> finished`
       + (h.old_waiting ? ` · older recordings waiting for night: <b>${num(h.old_waiting)}</b>` : "")
       + `</div></article>`;
   });
   $("labCards").innerHTML = cards.join("");
-  $("labCards").querySelectorAll(".bar i").forEach((bar) => { bar.style.width = `${bar.dataset.pct}%`; });
+  $("labCards").querySelectorAll(".lc-bar i").forEach((bar) => { bar.style.width = `${bar.dataset.pct}%`; });
   $("labHint").textContent = d.you && d.you.hospitals ? `Your hospitals: ${d.you.hospitals.map((x) => clinicName(x) || x).join(", ")}` : "Admin: every hospital";
 }
 
@@ -3056,22 +3055,23 @@ function drawLabRecs(total) {
     $("lrMore").hidden = true;
     return;
   }
-  const yes = (ok, text) => ok ? tag("good", text) : tag("quiet", "not yet");
-  $("lrTable").innerHTML = `<table><thead><tr><th>Visit</th><th>Doctor</th><th>Recorded</th><th>Audio</th>`
-    + `<th>Prescription</th><th>Lab</th><th class="num">Transcript</th><th class="num">NER</th><th>You</th><th></th></tr></thead><tbody>`
+  $("lrTable").innerHTML = `<table><thead><tr><th>Visit</th><th>In the archive</th><th>Lab</th>`
+    + `<th>You</th></tr></thead><tbody>`
     + LR_ROWS.map((r, i) => {
       const [tone, text] = LAB_STEP[r.lab] || ["quiet", r.lab];
+      const archive = r.archived
+        ? tag("good", "audio") + " " + (r.prescription ? tag("good", "prescription") : tag("warn", "no prescription yet"))
+        : tag("quiet", r.confirmed ? "being archived" : "not archived yet");
+      const result = r.transcript_chars != null
+        ? `<span class="lr-sub">${num(r.transcript_chars)} characters, ${num(r.ner_entities || 0)} medical items</span>` : "";
       return `<tr class="${r.lab === "failed" ? "row-bad" : ""}">`
-        + td("Visit", `<span class="mono">${esc(r.visit || r.session_id)}</span>`)
-        + td("Doctor", esc(r.doctor_id || ""))
-        + td("Recorded", `${esc(shortDay(r.date))}${r.start ? ` <span class="hint">${esc(r.start)}</span>` : ""}`)
-        + td("Audio", r.archived ? tag("good", "archived") : tag(r.confirmed ? "quiet" : "warn", r.confirmed ? "copying" : "not confirmed"))
-        + td("Prescription", yes(r.prescription, "from CMED"))
-        + td("Lab", tag(tone, text, r.done_at ? `Done ${when(r.done_at)}` : ""))
-        + td("Transcript", r.transcript_chars != null ? `${num(r.transcript_chars)} chars` : "—", "num")
-        + td("NER", r.ner_entities != null ? `${num(r.ner_entities)} items` : "—", "num")
-        + td("You", r.downloaded_by_you ? tag("good", "downloaded") : tag("quiet", "not yet"))
-        + td("", r.folder ? `<button type="button" class="chip" data-copy="${i}" title="${esc(r.folder)}">Copy folder</button>` : "")
+        + td("Visit", `<span class="mono lr-main">${esc(r.visit || r.session_id)}</span>`
+          + `<span class="lr-sub">Doctor ${esc(r.doctor_id || "–")}, ${esc(shortDay(r.date))}${r.start ? " " + esc(r.start) : ""}</span>`, "wrap")
+        + td("In the archive", `<span class="lr-files">${archive}</span>`)
+        + td("Lab", tag(tone, text, r.done_at ? `Done ${when(r.done_at)}` : "") + result)
+        + td("You", `<span class="lr-you">${r.downloaded_by_you ? tag("good", "downloaded") : tag("quiet", "not yet")}`
+          + (r.folder ? `<button type="button" class="chip" data-copy="${i}" title="${esc(r.folder)}">Copy folder</button>` : "")
+          + `</span>`)
         + `</tr>`;
     }).join("") + `</tbody></table>`;
   $("lrMsg").textContent = `${num(LR_ROWS.length)} of ${num(total)} shown`;
