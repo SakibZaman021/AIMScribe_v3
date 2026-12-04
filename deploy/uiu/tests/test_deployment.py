@@ -48,7 +48,7 @@ def test_the_database_viewer_is_reached_only_through_the_portal():
 
 def test_the_gateway_opens_only_80_443_and_the_beta_and_audit_ports():
     """To the world: 80, 443, 9443 (the beta server, BETA_SERVER.md) and 8444
-    (the audit door, deploy/audit). Anything else is bound to the loopback."""
+    (Dibya's port, deploy/dibya). Anything else is bound to the loopback."""
     public = {p.split(":")[0] for p in SERVICES["gateway"]["ports"]
               if not p.startswith("127.0.0.1:")}
     assert public == {"80", "443", "9443", "8444"}

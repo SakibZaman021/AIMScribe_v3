@@ -62,7 +62,7 @@ for f in backend/tests/test_*.py; do
 done
 suite "archive worker" backend/archive_worker
 suite "pipeline agent" pipeline_agent
-suite "audit compartment (Dibya)" deploy/audit
+suite "Dibya's space" deploy/dibya
 suite "deployment, backups, monitor, deployer" deploy/uiu
 suite "tools" tools test_channel_b_test.py test_load_test.py
 
