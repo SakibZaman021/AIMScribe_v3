@@ -48,7 +48,7 @@ def test_the_database_viewer_is_reached_only_through_the_portal():
 
 def test_the_gateway_opens_only_80_443_and_the_beta_and_audit_ports():
     """To the world: 80, 443, 9443 (the beta server, BETA_SERVER.md) and 8444
-    (the audit door, deploy/audit). Anything else is bound to the loopback."""
+    (Dibya's port, deploy/dibya). Anything else is bound to the loopback."""
     public = {p.split(":")[0] for p in SERVICES["gateway"]["ports"]
               if not p.startswith("127.0.0.1:")}
     assert public == {"80", "443", "9443", "8444"}
@@ -593,16 +593,18 @@ def test_the_api_is_given_the_erase_switches():
         assert name in env, f"{name} is read by the API but never passed to it"
 
 
-def test_the_audit_door_needs_an_auditor_and_hides_the_login_from_the_dashboard():
+def test_port_8444_is_dibyas_and_never_carries_aimscribes_login():
+    """4 Dec 2026: no sign-in of ours on 8444 (his system, his users), but a browser
+    sends one host's cookies to every port, so AIMScribe's are taken out, and his
+    program may not set one. Checked against Caddy itself on the server."""
     door = CADDYFILE[CADDYFILE.index("{$AIMS_PUBLIC_HOST}:8444 {"):]
-    assert "uri /auth/check-audit" in door
-    assert "copy_headers X-Portal-Email X-Portal-Role" in door
-    dashboard = door[door.index("	handle {"):]
-    assert "request_header -Cookie" in dashboard
-    assert "request_header -Authorization" in dashboard
-    transcripts = door[door.index("handle /aimscribe/transcript/*"):door.index("	handle {")]
-    assert "/api/v2/pipeline/audit/transcript/" in transcripts
-    assert "request_header -Cookie" not in transcripts      # the person's own sign-in
+    door = door[:door.index("\n}\n")]
+    assert "forward_auth" not in door and "check-audit" not in door
+    assert 'request_header Cookie "(^|;\\s*)aims_[^=;]*=[^;]*" ""' in door
+    assert 'header_down Set-Cookie "(?i)^\\s*aims_.*$" ""' in door
+    assert "request_header -X-Portal-Email" in door
+    assert "host.docker.internal:8445" in door                  # the relay to 127.0.0.1:8080
+    assert "handle_errors" in door
 
 
 def _docker_runs() -> bool:

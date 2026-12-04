@@ -1,0 +1,10 @@
+[Unit]
+Description=Relay for port 8444 to Dibya's program (127.0.0.1:8080)
+Requires=dibya-door.socket
+After=dibya-door.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:8080
+DynamicUser=yes
+PrivateTmp=yes
+NoNewPrivileges=yes

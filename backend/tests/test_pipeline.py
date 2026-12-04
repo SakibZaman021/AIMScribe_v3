@@ -185,6 +185,10 @@ async def test_a_job_goes_from_audio_to_metrics(world):
     inputs = await metrics.call("GET", f"/jobs/{compare['job_id']}/inputs",
                                 headers={"X-Pipeline-Ticket": compare["ticket"]})
     assert inputs.status_code == 200 and inputs.json()["ner"] == NER
+    # 4 Dec 2026: the transcript, the original clinical JSON and the archive's name too
+    assert inputs.json()["transcript"] == TRANSCRIPT
+    assert isinstance(inputs.json()["original"], dict) and "visit" in inputs.json()["original"]
+    assert inputs.json()["keep_as"] == job["keep_as"]
     posted = await metrics.call("POST", f"/jobs/{compare['job_id']}/results/metrics",
                                 {"ticket": compare["ticket"], "model": "dibbo",
                                  "model_version": "0.1", "data": METRICS})

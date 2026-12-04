@@ -788,7 +788,15 @@ def _without_personal(value: Any) -> Any:
 @router.get("/jobs/{job_id}/inputs")
 async def compare_inputs(job_id: str, machine=Depends(require_machine),
                          x_pipeline_ticket: Optional[str] = Header(None)):
-    """CMED's prescription and the lab's NER for one compare job. Never audio."""
+    """
+    One compare job's inputs. Never audio.
+
+    4 Dec 2026, the owner's decision: the audit system receives, besides the
+    prescription and the NER, the transcript and the ORIGINAL clinical JSON
+    (the archive's `<name>.json`, unchanged: the gold standard it compares the
+    NER with), and the archive's folder and name to file them under.
+    `prescription` (without personal fields) stays for older clients.
+    """
     _role(machine, "metrics")
     job = await _job_for(job_id, machine, kind="compare")
     check_ticket(x_pipeline_ticket or "", job, machine, "metrics")
@@ -801,17 +809,21 @@ async def compare_inputs(job_id: str, machine=Depends(require_machine),
                      if p["part_no"] == job["part_no"]), None)
     document = await api_v2._clinical_document(session, part=part) if session else {}
     async with repo._acquire() as conn:
-        ner = await conn.fetchval("""
-            SELECT r.body FROM pipeline_results r JOIN pipeline_jobs j ON j.job_id = r.job_id
+        rows = await conn.fetch("""
+            SELECT r.kind, r.body FROM pipeline_results r
+              JOIN pipeline_jobs j ON j.job_id = r.job_id
              WHERE j.kind = 'lab' AND j.copy_object_key = $1 AND j.run = $2
-               AND r.kind = 'ner'
+               AND r.kind IN ('transcript', 'ner')
         """, job["copy_object_key"], job["run"])
+    lab = {r["kind"]: json.loads(r["body"]) if isinstance(r["body"], str) else r["body"]
+           for r in rows}
     await repo.audit(event_type="pipeline.inputs_sent", actor_type="device",
                      actor_id=machine["name"], session_id=job["session_id"],
                      detail={"job": job_id})
     return {"job_id": job_id, "rec": job["rec"],
             "prescription": _without_personal(document.get("prescription")),
-            "ner": json.loads(ner) if isinstance(ner, str) else ner}
+            "ner": lab.get("ner"), "transcript": lab.get("transcript"),
+            "original": document, "keep_as": keep_as(job)}
 
 
 @router.get("/metrics")

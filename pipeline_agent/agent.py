@@ -85,7 +85,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, Optional, Tuple
 from urllib.parse import urlsplit
 import ipaddress
 
@@ -503,6 +503,12 @@ class Job:
     def _metrics(self) -> None:
         inputs = self.server.call("GET", f"/jobs/{self.id}/inputs",
                                   headers={"X-Pipeline-Ticket": self.ticket}).json()
+        if isinstance(self.command, Deliverer):
+            files = self.command.deliver(inputs)
+            # the receipt: the job is done once the three files are in the folder
+            self._post("metrics", {"scores": {}, "details": {"delivered": files}},
+                       {"model": "aimscribe-delivery", "model_version": "1"})
+            return
         if isinstance(self.command, ModelService):
             service = self.command
             self._post("metrics", service.compare(inputs), service.model())
@@ -512,6 +518,66 @@ class Job:
         ran = self._run_command("--inputs", str(path))
         data = json.loads((ran["out"] / "metrics.json").read_text(encoding="utf-8"))
         self._post("metrics", data, ran["model"])
+
+
+# ---------------------------------------------------------------- delivery to a folder
+
+class Deliverer:
+    """
+    4 Dec 2026, the owner's decision for the audit system: for every
+    consultation, three JSON files in a folder of the partner's own, under the
+    archive's folders and names, and nothing else (never audio):
+
+        <hospital>/<doctor>/<date>/<patient>_<doctor>_<visit>/
+            <stem>.json                  the original clinical JSON, unchanged
+            <stem>.v<run>.transcript.json
+            <stem>.v<run>.ner.json       written last: the three are complete
+
+    Each file appears whole (written beside, then renamed). New folders take
+    the inbox's group (set-group-ID), so the partner can read, move and
+    delete them.
+    """
+
+    def __init__(self, folder: Path) -> None:
+        self.root = folder.resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def place(self, keep_as: Any) -> Tuple[Path, str, str]:
+        if not isinstance(keep_as, dict):
+            raise RuntimeError("the server sent no archive name for this job")
+        parts = [p for p in str(keep_as.get("folder") or "").split("/") if p]
+        name = str(keep_as.get("name") or "")
+        stem, dot_v, run = name.rpartition(".v")
+        if not parts or not dot_v or not run.isdigit() or not all(
+                _SAFE_PART.match(p) for p in parts + [name]):
+            raise RuntimeError(f"unusable archive name {keep_as!r}")
+        base = self.root
+        for part in parts:
+            base = base / part
+            if not base.is_dir():
+                base.mkdir()
+                os.chmod(base, 0o2770)
+        return base, stem, name
+
+    @staticmethod
+    def _write(path: Path, body: Any) -> None:
+        part = path.with_name("." + path.name + ".part")
+        part.write_text(json.dumps(body, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.chmod(part, 0o660)
+        os.replace(part, path)
+
+    def deliver(self, inputs: Dict[str, Any]) -> list:
+        missing = [k for k in ("original", "transcript", "ner") if not inputs.get(k)]
+        if missing:
+            raise RuntimeError(f"not ready yet: no {', '.join(missing)}")
+        base, stem, name = self.place(inputs.get("keep_as"))
+        files = [(f"{stem}.json", inputs["original"]),
+                 (f"{name}.transcript.json", inputs["transcript"]),
+                 (f"{name}.ner.json", inputs["ner"])]
+        for file_name, body in files:
+            self._write(base / file_name, body)
+        log.info("Delivered %s", name)
+        return [file_name for file_name, _ in files]
 
 
 # ---------------------------------------------------------------- the locked local copy
@@ -996,6 +1062,11 @@ def run(args: argparse.Namespace) -> None:
                               ner_path=args.ner_path, compare_path=args.compare_path,
                               model_path=args.model_path, token=token,
                               allow_remote=args.allow_remote_model)
+    if args.deliver_dir:
+        if args.role != "metrics":
+            sys.exit("--deliver-dir is for a metrics machine (the audit system's inbox).")
+        target = Deliverer(Path(args.deliver_dir))
+        log.info("Delivering the three JSON files of every consultation into %s", target.root)
     keeper = None
     if args.keep_dir:
         keeper = Keeper(Path(args.keep_dir), args.keep_key, args.keep_min_free_gb)
@@ -1054,6 +1125,8 @@ def main(argv=None) -> None:
     how = r.add_mutually_exclusive_group(required=True)
     how.add_argument("--command", help="the model as a command that reads and writes files")
     how.add_argument("--model-url", help="the model as an HTTP service on this machine")
+    how.add_argument("--deliver-dir", help="metrics: no model; put each consultation's original "
+                                           "JSON, transcript and NER in this folder")
     r.add_argument("--transcribe-path", default="/v1/transcribe")
     r.add_argument("--ner-path", default="/v1/ner")
     r.add_argument("--compare-path", default="/v1/compare")

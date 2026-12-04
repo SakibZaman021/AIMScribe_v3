@@ -268,52 +268,36 @@ http://:6001 {
 }
 
 # ----------------------------------------------------------------
-# The audit door (deploy/audit/README.md): Dibya's prescription-audit
-# dashboard, on this name's port 8444.
-#   - Who may come in: an auditor or an admin, signed in with Google on the
-#     beta portal (/auth/check-audit); anyone else is sent to sign in or
-#     refused. The gateway hands the dashboard their email as X-Portal-Email
-#     (forward_auth sets it on every request, so a browser cannot claim one).
-#   - The dashboard never sees a login cookie: it is removed here.
-#   - Transcripts come from AIMScribe itself, with the person's own sign-in,
-#     never through the dashboard's code; each read is logged by email.
-#   - The dashboard listens on the droplet's loopback only; the compartment's
-#     relay (audit-door.socket) hands it this gateway's requests, and nobody
-#     else's. The gateway never joins the compartment's networks. Until the
-#     compartment runs: 502 here, and nothing else changes.
+# Port 8444 is Dibya's (deploy/dibya/README.md; the owner's decision,
+# 4 Dec 2026): everything that arrives here goes to his program, which
+# answers on 127.0.0.1:8080 of this machine (the relay dibya-door.socket
+# hands it on). No sign-in and no roles here: who may use his system is his
+# decision. The gateway adds only HTTPS, and three things that protect
+# AIMScribe, not him:
+#   - AIMScribe's own cookies (aims_*) are taken out of every request: a
+#     browser sends one host's cookies to all of its ports;
+#   - his program cannot set or replace a cookie named aims_*;
+#   - X-Portal-* headers are removed, so nobody mistakes them for ours.
+# While nothing answers on 8080: a short "not running" page.
 # ----------------------------------------------------------------
 {$AIMS_PUBLIC_HOST}:8444 {
 	encode zstd gzip
 
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
-		X-Content-Type-Options "nosniff"
-		X-Frame-Options "DENY"
-		Referrer-Policy "no-referrer"
 		-Server
 	}
 
-	request_body {
-		max_size 2MB
+	request_header Cookie "(^|;\s*)aims_[^=;]*=[^;]*" ""
+	request_header Cookie "^;\s*" ""
+	request_header -X-Portal-Email
+	request_header -X-Portal-Role
+
+	reverse_proxy {$AIMS_DIBYA_UPSTREAM:host.docker.internal:8445} {
+		header_down Set-Cookie "(?i)^\s*aims_.*$" ""
 	}
 
-	forward_auth {$AIMS_AUDIT_PORTAL:aimsbeta-api:6000} {
-		uri /auth/check-audit
-		copy_headers X-Portal-Email X-Portal-Role
-	}
-
-	handle /aimscribe/transcript/* {
-		uri replace /aimscribe/transcript/ /api/v2/pipeline/audit/transcript/
-		reverse_proxy {$AIMS_AUDIT_PORTAL:aimsbeta-api:6000} {
-			header_up X-Forwarded-Proto https
-			header_up X-Forwarded-For {remote_host}
-			header_up X-Real-IP {remote_host}
-		}
-	}
-
-	handle {
-		request_header -Cookie
-		request_header -Authorization
-		reverse_proxy {$AIMS_AUDIT_DASHBOARD:host.docker.internal:8445}
+	handle_errors {
+		respond "This system is not running right now." 502
 	}
 }
