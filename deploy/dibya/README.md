@@ -28,6 +28,14 @@ sudo deploy/dibya/setup_space.sh --key dibya.pub          # when his SSH key arr
 Enrolling the first metrics machine makes a compare job for every consultation the lab
 has finished, so the inbox fills with the earlier ones first.
 
+## His GitHub sync (like the owner's deployer, inside his account)
+
+`sudo deploy/dibya/autosync/install.sh` installs `~/bin/autosync.sh` and a user timer
+(every 2 minutes) in his account, and makes a read-only GitHub key `~/.ssh/github_deploy`.
+He adds its `.pub` to his repository's Deploy keys and writes `REPO=` in
+`~/autosync.conf`; then each commit is pulled and `docker compose up -d --build` runs
+in his rootless Docker. It runs as him, so it can touch nothing outside his space.
+
 ## Day to day
 
 ```bash

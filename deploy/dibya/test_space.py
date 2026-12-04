@@ -47,3 +47,13 @@ def test_his_share_is_capped_and_he_gets_no_administrator_rights():
         assert grant not in script
     assert "sshd -t" in script                         # an SSH change is checked before reload
     assert 'setfacl -m "u:$USER_NAME:---" /srv' in script   # AIMScribe's data is closed to him
+
+
+def test_his_github_sync_runs_as_him_and_touches_only_his_space():
+    sync = (HERE / "autosync" / "autosync.sh").read_text(encoding="utf-8")
+    assert "sudo" not in sync and "/srv" not in sync and "/home/aims" not in sync
+    assert 'DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"' in sync   # his rootless Docker only
+    assert "github_deploy" in sync
+    install = (HERE / "autosync" / "install.sh").read_text(encoding="utf-8")
+    assert "systemctl --user enable --now autosync.timer" in install       # a timer in HIS account
+    assert "no write access" in install                                    # a read-only deploy key
