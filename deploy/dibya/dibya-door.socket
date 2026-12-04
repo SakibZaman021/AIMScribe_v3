@@ -1,0 +1,12 @@
+# Port 8444 -> Dibya's program (deploy/dibya). The gateway (in Docker) reaches
+# this relay on docker0; it hands each connection to 127.0.0.1:8080, where his
+# program answers. @DOCKER0@ is filled in by setup_space.sh.
+[Unit]
+Description=Relay for port 8444 to Dibya's program
+
+[Socket]
+ListenStream=@DOCKER0@:8445
+FreeBind=yes
+
+[Install]
+WantedBy=sockets.target

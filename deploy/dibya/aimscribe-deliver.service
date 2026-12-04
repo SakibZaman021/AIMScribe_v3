@@ -1,0 +1,30 @@
+# Puts each consultation's original JSON, transcript and NER in Dibya's inbox
+# (deploy/dibya). A metrics machine of the pipeline: it can never fetch audio.
+# @MACHINE@ is filled in by setup_space.sh --machine <id>.
+[Unit]
+Description=AIMScribe delivery to Dibya's inbox
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=aimscribe-deliver
+UMask=0007
+WorkingDirectory=/opt/aimscribe-deliver
+LoadCredentialEncrypted=agent-passphrase:/etc/credstore.encrypted/aimscribe-deliver-passphrase
+ExecStart=/usr/bin/python3 /opt/aimscribe-deliver/agent.py run \
+    --server https://aimscribe.iriic.uiu.ac.bd \
+    --machine @MACHINE@ \
+    --keys /etc/aimscribe-deliver --role metrics \
+    --deliver-dir /home/dibya/inbox --parallel 2 \
+    --work /var/lib/aimscribe-deliver/work
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/dibya/inbox /var/lib/aimscribe-deliver /etc/aimscribe-deliver
+MemoryMax=256M
+CPUQuota=50%
+
+[Install]
+WantedBy=multi-user.target

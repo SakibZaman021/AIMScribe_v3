@@ -102,6 +102,46 @@ def test_a_metrics_job_posts_its_metrics(tmp_path):
     assert posted and posted[0][2]["data"] == {"scores": {"recall": 1.0}}
 
 
+STEM = "0a1b2c3d-1111-4222-8333-444455556666_258-4_AALO_KARAIL_visit-1a2b3c4d_101502_102233_20261205"
+DELIVERY = {"job_id": "cmp_x", "rec": "rec_x",
+            "original": {"visit": {"doctor_id": "258-4"}, "prescription": {"items": []}},
+            "transcript": {"language": "bn", "text": "জ্বর"},
+            "ner": {"entities": [{"type": "symptom", "text": "জ্বর"}]},
+            "keep_as": {"folder": "AALO_KARAIL/258-4/2026-12-05/0a1b2c3d-1111-4222-8333-444455556666_"
+                                  "258-4_visit-1a2b3c4d", "name": STEM + ".v1"}}
+
+
+def test_delivery_puts_the_three_files_under_the_archive_name(tmp_path):
+    # a short root: the archive names are long, and Windows stops at 260 characters
+    inbox, work = Path(tempfile.mkdtemp(prefix="in")), tmp_path / "work"
+    work.mkdir()
+    server = FakeServer(inputs=DELIVERY)
+    agent.Job(server, a_job(job_id="cmp_" + "d" * 32), "metrics", agent.Deliverer(inbox),
+              work, None).run()
+    folder = inbox / DELIVERY["keep_as"]["folder"]
+    assert sorted(p.name for p in folder.iterdir()) == sorted(
+        [STEM + ".json", STEM + ".v1.transcript.json", STEM + ".v1.ner.json"])
+    assert json.loads((folder / (STEM + ".json")).read_text(encoding="utf-8")) == DELIVERY["original"]
+    assert json.loads((folder / (STEM + ".v1.ner.json")).read_text(encoding="utf-8")) == DELIVERY["ner"]
+    receipt = [c for c in server.calls if c[1].endswith("/results/metrics")][0][2]
+    assert receipt["model"] == "aimscribe-delivery" and receipt["data"]["scores"] == {}
+    assert len(receipt["data"]["details"]["delivered"]) == 3
+
+
+@pytest.mark.parametrize("change", [{"transcript": None}, {"ner": None}, {"original": {}},
+                                    {"keep_as": {"folder": "../../etc", "name": STEM + ".v1"}},
+                                    {"keep_as": {"folder": "A/b", "name": "no-run"}}])
+def test_delivery_writes_nothing_until_everything_is_there_and_safe(tmp_path, change):
+    inbox = tmp_path / "inbox"
+    (tmp_path / "work").mkdir()
+    server = FakeServer(inputs={**DELIVERY, **change})
+    agent.Job(server, a_job(job_id="cmp_" + "e" * 32), "metrics", agent.Deliverer(inbox),
+              tmp_path / "work", None).run()
+    assert not any(c[1].endswith("/results/metrics") for c in server.calls)
+    assert any(c[1].endswith("/fail") for c in server.calls)          # tried again later
+    assert not [p for p in inbox.rglob("*") if p.is_file()]
+
+
 def test_keygen_never_overwrites_keys(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv(agent.PASSPHRASE_ENV, "correct horse battery staple")
     agent.keygen(tmp_path / "keys")
