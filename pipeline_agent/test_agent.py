@@ -128,6 +128,18 @@ def test_delivery_puts_the_three_files_under_the_archive_name(tmp_path):
     assert len(receipt["data"]["details"]["delivered"]) == 3
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="set-group-ID folders are a Linux thing")
+def test_delivery_folders_keep_the_inboxs_set_group_id(tmp_path):
+    import stat
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    os.chmod(inbox, 0o2770)
+    folder, _, _ = agent.Deliverer(inbox).place(DELIVERY["keep_as"])
+    while folder != inbox:
+        assert folder.stat().st_mode & stat.S_ISGID, folder      # never cleared on the way down
+        folder = folder.parent
+
+
 @pytest.mark.parametrize("change", [{"transcript": None}, {"ner": None}, {"original": {}},
                                     {"keep_as": {"folder": "../../etc", "name": STEM + ".v1"}},
                                     {"keep_as": {"folder": "A/b", "name": "no-run"}}])

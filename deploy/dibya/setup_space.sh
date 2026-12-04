@@ -95,6 +95,12 @@ EOF
     systemctl reload apparmor
 fi
 for _ in $(seq 20); do [ -d "/run/user/$UID_N" ] && break; sleep 1; done
+# His user manager may have started before dbus-user-session was installed: no bus,
+# and the rootless installer then makes only a CLI context. Restart it once.
+if [ ! -S "/run/user/$UID_N/bus" ]; then
+    systemctl restart "user@$UID_N.service"
+    for _ in $(seq 20); do [ -S "/run/user/$UID_N/bus" ] && break; sleep 1; done
+fi
 as_him() { sudo -u "$USER_NAME" -H env XDG_RUNTIME_DIR="/run/user/$UID_N" \
                DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$UID_N/bus" "$@"; }
 if [ ! -S "/run/user/$UID_N/docker.sock" ]; then

@@ -7,6 +7,10 @@
 # ================================================================
 flask>=3.0.0
 fastapi>=0.109.0
+# 4 Dec 2026: opentelemetry-api 1.46 changed _logs.get_logger, and FastAPI 0.165's
+# own telemetry still calls the old form: every request fails with a TypeError.
+# Lift this once FastAPI follows.
+opentelemetry-api<1.46
 uvicorn[standard]>=0.27.0
 pydub>=0.25.1
 pyngrok>=7.0.0

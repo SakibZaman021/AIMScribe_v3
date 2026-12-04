@@ -555,8 +555,10 @@ class Deliverer:
         for part in parts:
             base = base / part
             if not base.is_dir():
-                base.mkdir()
-                os.chmod(base, 0o2770)
+                # No chmod: a new folder inherits the inbox's group and its
+                # set-group-ID bit by itself, and a chmod by a user outside that
+                # group would clear the bit (4 Dec: the partner lost access).
+                base.mkdir(mode=0o770)
         return base, stem, name
 
     @staticmethod
