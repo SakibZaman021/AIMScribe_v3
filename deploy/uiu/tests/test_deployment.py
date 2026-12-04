@@ -102,7 +102,7 @@ def test_the_api_believes_x_forwarded_for_from_the_gateway_alone():
 
 def test_the_gateway_answers_only_for_the_configured_host():
     assert "{$AIMS_PUBLIC_HOST}" in CADDYFILE
-    assert "reverse_proxy api:6000" in CADDYFILE
+    assert "reverse_proxy aims-api:6000" in CADDYFILE
 
 
 def test_the_gateway_keeps_credentials_out_of_its_log():
@@ -133,7 +133,7 @@ def test_admin_the_dashboard_and_the_viewer_need_a_google_sign_in():
     portal = [line for line in CADDYFILE.split("\n") if line.strip().startswith("@portal path")][0]
     for path in ("/api/v2/admin/*", "/api/v2/dashboard/*", "/db/*", "/dashboard/*"):
         assert path in portal
-    door = _block(CADDYFILE, "forward_auth @portal api:6000")
+    door = _block(CADDYFILE, "forward_auth @portal aims-api:6000")
     assert "uri /auth/check" in door and "copy_headers X-Portal-Email X-Portal-Role" in door
     assert "basic_auth" not in CADDYFILE
     # An address allow-list can still be added on top.
@@ -622,3 +622,13 @@ def test_caddy_itself_accepts_the_caddyfile():
          SERVICES["gateway"]["image"], "caddy", "validate", "--config", "/etc/caddy/Caddyfile",
          "--adapter", "caddyfile"], capture_output=True, text=True, timeout=600)
     assert answer.returncode == 0, answer.stderr[-3000:]
+
+
+def test_the_real_site_names_the_real_api_by_its_container_name():
+    """4-5 Dec 2026: the gateway sits on the real network and on beta's, and on
+    both a container answers to `api`. After the API restarted, `api` led the
+    real address to beta for 90 minutes. The real blocks must say aims-api."""
+    import re
+    bare = re.findall(r"(?:reverse_proxy|forward_auth)(?:\s+@\w+)?\s+api:\d+", CADDYFILE)
+    assert bare == [], bare
+    assert CADDYFILE.count("aims-api:6000") >= 4

@@ -65,7 +65,7 @@
 	}
 
 	handle /health {
-		reverse_proxy api:6000
+		reverse_proxy aims-api:6000
 	}
 
 	# Never from the internet. The old v1 pipeline, the generated API
@@ -84,7 +84,7 @@
 	# (X-Portal-Role), set here on every request, so a browser cannot claim
 	# one. Not configured, nobody is let in: the portal fails closed.
 	@portal path /dashboard /dashboard/* /db /db/* /api/v2/admin /api/v2/admin/* /api/v2/dashboard /api/v2/dashboard/*
-	forward_auth @portal api:6000 {
+	forward_auth @portal aims-api:6000 {
 		uri /auth/check
 		copy_headers X-Portal-Email X-Portal-Role X-Portal-Db-User
 	}
@@ -113,7 +113,7 @@
 	}
 
 	handle {
-		reverse_proxy api:6000 {
+		reverse_proxy aims-api:6000 {
 			header_up X-Forwarded-Proto https
 			# The client's address, as this gateway saw it. A value the client
 			# sent itself is replaced, never appended to: the API trusts this
@@ -247,7 +247,7 @@
 http://:6001 {
 	@lab path /api/v2/admin /api/v2/admin/* /api/v2/dashboard /api/v2/dashboard/* /health /health/*
 	handle @lab {
-		reverse_proxy api:6000 {
+		reverse_proxy aims-api:6000 {
 			header_up X-Forwarded-For {remote_host}
 			header_up X-Request-ID {http.request.uuid}
 		}
