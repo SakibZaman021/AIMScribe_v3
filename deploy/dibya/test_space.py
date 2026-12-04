@@ -46,3 +46,4 @@ def test_his_share_is_capped_and_he_gets_no_administrator_rights():
     for grant in ("-aG docker", "-aG sudo", "sudoers", "-G docker", "-G sudo"):
         assert grant not in script
     assert "sshd -t" in script                         # an SSH change is checked before reload
+    assert 'setfacl -m "u:$USER_NAME:---" /srv' in script   # AIMScribe's data is closed to him

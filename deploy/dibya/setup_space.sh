@@ -62,6 +62,10 @@ UID_N=$(id -u "$USER_NAME")
 chown "$USER_NAME:$USER_NAME" "$HOME_DIR"
 chmod 750 "$HOME_DIR"
 rm -rf "$HOME_DIR/lost+found"
+# AIMScribe's own data (/srv: archive copies, beta) was left readable by every
+# user while aims was the only one. Closed to him alone, nothing else changes
+# (4 Dec 2026: he could list 55 encrypted recordings there).
+setfacl -m "u:$USER_NAME:---" /srv
 if ! grep -q "^$USER_NAME:" /etc/subuid; then
     start=$(awk -F: 'BEGIN{m=100000} {e=$2+$3; if (e>m) m=e} END{print m}' /etc/subuid /etc/subgid)
     usermod --add-subuids "$start-$((start + 65535))" --add-subgids "$start-$((start + 65535))" "$USER_NAME"

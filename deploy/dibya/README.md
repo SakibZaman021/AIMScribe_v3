@@ -5,7 +5,7 @@ things, and decides nothing else about it.
 
 | What | How |
 |---|---|
-| A share of this machine | user `dibya`; 2 CPU cores, 3 GB memory (systemd `user-<uid>.slice`), a 60 GB disk of his own mounted as his home (`/var/lib/dibya-home.img`); his own rootless Docker; no administrator rights, not in the `docker` group |
+| A share of this machine | user `dibya`; 2 CPU cores, 3 GB memory (systemd `user-<uid>.slice`), a 60 GB disk of his own mounted as his home (`/var/lib/dibya-home.img`); his own rootless Docker; no administrator rights, not in the `docker` group; `/srv` (AIMScribe's data) closed to him by ACL |
 | Port 8444 | the gateway adds HTTPS and passes everything to `127.0.0.1:8080` through `dibya-door.socket`; no sign-in of ours. It only removes AIMScribe's `aims_*` cookies (a browser sends them to every port) and stops his program from setting one |
 | The data | `aimscribe-deliver.service` (the pipeline agent, role `metrics`, `--deliver-dir`) writes each consultation's original clinical JSON, transcript and NER into `/home/dibya/inbox`, under the archive's folders and names. Never audio: a metrics machine cannot fetch it |
 
