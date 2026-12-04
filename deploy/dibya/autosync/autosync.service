@@ -1,0 +1,6 @@
+[Unit]
+Description=Pull Dibya's GitHub repository and restart it when it changed
+
+[Service]
+Type=oneshot
+ExecStart=%h/bin/autosync.sh
