@@ -75,6 +75,11 @@ async def test_each_visit_counts_once_by_its_longest_recording(dbs, monkeypatch)
         actual = await listed(state="actual_patient")
         assert set(actual) == {rec["a_long"], rec["b_only"], rec["c_first"], rec["d_novisit"]}
 
+        repeats = await listed(state="repeat")
+        assert set(repeats) == {rec["a_mid"], rec["a_short"], rec["c_second"]}
+        assert set(repeats) | set(actual) == set(everything)  # every recording is one or the other
+        assert not set(repeats) & set(actual)
+
         short = await listed(state="short_conv")
         assert set(short) == {rec["a_short"], rec["b_only"]}  # under 90 s; 90 s is not
 
@@ -89,12 +94,15 @@ async def test_each_visit_counts_once_by_its_longest_recording(dbs, monkeypatch)
         assert facets["counts"]["total"] == 7
         assert facets["counts"]["actual_patient"] == 4
         assert facets["counts"]["short_conv"] == 2
+        assert facets["counts"]["repeat"] == 3
 
         summary = (await client.get("/api/v2/dashboard/summary", params={
             "from": DAY.isoformat(), "to": DAY.isoformat(), "hospital_id": "HOSP003"})).json()
         assert summary["volume"]["actual_patients"] >= 4
         assert summary["volume"]["short_conv"] >= 2
-        assert summary["volume"]["total_recordings"] - summary["volume"]["actual_patients"] >= 3
+        v = summary["volume"]
+        assert v["repeat_recordings"] >= 3
+        assert v["actual_patients"] + v["repeat_recordings"] == v["total_recordings"]
 
     # Nothing changed in the store.
     async with dbs.rec.acquire() as conn:
