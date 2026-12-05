@@ -173,7 +173,20 @@ async def _volume(conn, start: date, end: date, clinic: Optional[str]) -> Dict[s
     def tidy(bucket) -> List[Dict[str, Any]]:
         return [{**e, "hours": round(e["hours"], 2)} for e in bucket.values()]
 
+    # 5 Dec 2026: patients (one recording per visit) and short recordings,
+    # counted on the same rows as the total.
+    seen = await conn.fetchrow(f"""
+        SELECT count(*) FILTER (WHERE {ACTUAL_PATIENT}) AS actual,
+               count(*) FILTER (WHERE {SHORT_CONV}) AS short
+          FROM sessions s
+         WHERE s.session_date BETWEEN $1 AND $2
+           AND ($3::text[] IS NULL OR s.hospital_id = ANY($3::text[]))
+           AND s.confirmation <> 'refused'
+    """, start, end, clinic)
+
     return {
+        "actual_patients": int(seen["actual"] or 0) if seen else 0,
+        "short_conv": int(seen["short"] or 0) if seen else 0,
         "total_recordings": sum(r["recordings"] for r in rows),
         "total_hours": round(sum(float(r["hours"]) for r in rows), 2),
         "by_day": tidy(by_day),
@@ -592,6 +605,27 @@ RECORDING_STATES: Dict[str, str] = {
                  "WHERE m.session_id = s.session_id AND m.track IS NOT NULL) AND " + _PIECE_CUT
                  + "))",
 }
+# 5 Dec 2026 (the owner): one visit is often recorded more than once - the
+# recorder restarted, the doctor reopened the patient - and a very short
+# recording rarely gives a transcript. Nothing is removed or changed: these
+# are two more ways of counting and listing what is stored.
+#
+# Short conv: a finished recording shorter than 1.5 min (0 s up).
+SHORT_CONV_SECONDS = 90
+SHORT_CONV = ("(s.closed_at IS NOT NULL AND COALESCE(s.total_duration_seconds, 0) < "
+              f"{SHORT_CONV_SECONDS})")
+# Actual patient: the one recording that stands for its visit (same clinic,
+# patient ID and CMED visit ID) - the longest; equally long, the first. A
+# recording with no visit ID is a visit of its own. On idx_sessions_visit_id.
+ACTUAL_PATIENT = (
+    "(s.visit_id IS NULL OR NOT EXISTS (SELECT 1 FROM sessions o "
+    "WHERE o.visit_id = s.visit_id AND o.hospital_id = s.hospital_id "
+    "AND o.patient_id IS NOT DISTINCT FROM s.patient_id AND o.session_id <> s.session_id "
+    "AND (COALESCE(o.total_duration_seconds, 0) > COALESCE(s.total_duration_seconds, 0) "
+    "OR (COALESCE(o.total_duration_seconds, 0) = COALESCE(s.total_duration_seconds, 0) "
+    "AND (o.opened_at, o.session_id) < (s.opened_at, s.session_id)))))")
+RECORDING_STATES["actual_patient"] = ACTUAL_PATIENT
+RECORDING_STATES["short_conv"] = SHORT_CONV
 _CONFIRMATIONS = ("pending", "unconfirmed", "confirmed", "refused", "expired", "legacy")
 
 
@@ -709,7 +743,7 @@ async def recordings(from_date: Optional[str] = Query(None, alias="from"),
 
         confirmed | pending | unconfirmed | refused | expired | legacy
         quarantined | stopped_early | unarchived | uncopied | on_jabra | not_jabra
-        no_sound
+        no_sound | sound_cut | actual_patient | short_conv
 
     `find` (26 Nov 2026): a patient ID or a visit ID, exactly.
     `shift` (26 Nov 2026): morning | evening, by when the recording opened.
@@ -795,7 +829,9 @@ async def recordings(from_date: Optional[str] = Query(None, alias="from"),
                    (EXISTS (SELECT 1 FROM segments q WHERE q.session_id = s.session_id)
                     AND NOT EXISTS (SELECT 1 FROM segments q WHERE q.session_id = s.session_id
                                       AND (q.rms_mean IS NULL OR q.rms_mean >= 4)))
-                       AS pieces_all_silent
+                       AS pieces_all_silent,
+                   -- 5 Dec 2026: Short conv, and the visit's actual-patient recording.
+                   {SHORT_CONV} AS short_conv, {ACTUAL_PATIENT} AS actual_patient
               FROM sessions s
               LEFT JOIN grant_authorisations g
                      ON g.jti = s.grant_jti AND g.patient_id = s.patient_id
@@ -844,6 +880,7 @@ def for_collector(row: Dict[str, Any]) -> Dict[str, Any]:
     minutes, no place in the audio, no sound map. Their alerts are unchanged.
     """
     return {**row, "minutes": None, "paused_minutes": None, "sound": None,
+            "short_conv": None,
             "pause_list": [{"at": p.get("at"), "open": p.get("open")}
                            for p in row.get("pause_list") or []],
             "doctor_log": [{**e, "audio_seconds": None} for e in row.get("doctor_log") or []]}
@@ -1045,6 +1082,10 @@ def _recording_row(row) -> Dict[str, Any]:
         "confirmation": row["confirmation"],
         "status": row["status"],
         "minutes": round(float(row["total_duration_seconds"] or 0) / 60, 1),
+        # 5 Dec 2026: shorter than 1.5 min; the longest recording of its visit.
+        "short_conv": bool(row["short_conv"]) if "short_conv" in row.keys() else None,
+        "actual_patient": (bool(row["actual_patient"])
+                           if "actual_patient" in row.keys() else None),
         "segments": row["segment_count"],
         "archived": row["archived_at"] is not None,
         "copied": row["copied_at"] is not None,
