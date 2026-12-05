@@ -46,6 +46,8 @@ const clinicName = (id) => {
 let myTelegram = {};
 const tag = (tone, text, tip) =>
   `<span class="tag ${tone}"${tip ? ` title="${esc(tip)}"` : ""}>${esc(text)}</span>`;
+// A data collector signed in to the portal (sees no lengths: 1 Dec 2026).
+function isCollector() { return !!(typeof PORTAL !== "undefined" && PORTAL && PORTAL.role === "collector"); }
 const empty = (title, line, ok) =>
   `<div class="empty${ok ? " ok" : ""}"><b>${esc(title)}</b>${esc(line || "")}</div>`;
 const ago = (minutes) => {
@@ -234,6 +236,9 @@ function barChart(host, rows) {
    ============================================================ */
 const STATE_LABELS = {
   "": "All",
+  // 5 Dec 2026: one recording per visit (the longest), and recordings under 1.5 min.
+  actual_patient: "Actual patients",
+  short_conv: "Short conv",
   pending: "Waiting for CMED",
   unconfirmed: "Not confirmed",
   confirmed: "Confirmed",
@@ -277,6 +282,15 @@ function drawTiles(d) {
     tile({ id: "all", value: num(total), label: "Recordings", tone: "info",
            note: `${num(v.total_hours)} h of audio`,
            tip: "All recordings in the date range. Click to list them." }),
+    // 5 Dec 2026: patients, not recordings - each visit once, by its longest recording.
+    tile({ id: "actual_patient", value: num(v.actual_patients || 0), label: "Actual patients",
+           note: total > (v.actual_patients || 0)
+             ? `${num(total - (v.actual_patients || 0))} repeat recordings not counted` : "one recording per visit",
+           tone: "info", pressed: STATE === "actual_patient",
+           tip: "Each visit (same patient ID and visit ID) once, by its longest recording. The other recordings of that visit stay stored and listed; they are only not counted here." }),
+    ...(isCollector() ? [] : [tile({ id: "short_conv", value: num(v.short_conv || 0), label: "Short conv",
+           note: "under 1.5 min", tone: v.short_conv ? "warn" : "good", pressed: STATE === "short_conv",
+           tip: "Finished recordings shorter than 1.5 minutes, repeats included. Too short to give much of a transcript. Kept, never deleted." })]),
     tile({ id: "confirmed", value: rate == null ? "–" : rate + "%", label: "Confirmed by CMED",
            note: `${num(confirmed)} of ${num(total)}`, pressed: STATE === "confirmed",
            tone: rate == null ? "quiet" : rate >= 98 ? "good" : rate >= 90 ? "warn" : "bad",
@@ -1366,8 +1380,12 @@ function recordingsTable(list) {
           + td("PC", r.pc ? `<span title="${esc(r.pc_id || "")}">${esc(r.pc)}</span>` : `<span class="hint">–</span>`)
           + td("Doctor", esc(r.doctor_id))
           + td("Patient", filesText(r), "wrap")
-          + td("Visit", r.visit_id ? esc(r.visit_id) : `<span class="hint">–</span>`)
-          + (showLength ? td("Length", `${num(r.minutes || 0)} min` + pauseLine(r), "num") : "")
+          + td("Visit", (r.visit_id ? esc(r.visit_id) : `<span class="hint">–</span>`)
+               + (r.actual_patient === false ? `<span class="tags sub2">${tag("quiet", "Repeat",
+                   "This visit has a longer recording; that one is counted under Actual patients. This one stays stored.")}</span>` : ""))
+          + (showLength ? td("Length", `${num(r.minutes || 0)} min`
+               + (r.short_conv ? `<span class="tags sub2">${tag("warn", "Short", "Shorter than 1.5 minutes.")}</span>` : "")
+               + pauseLine(r), "num") : "")
           + td("Microphone", micTag(r.microphone) + soundLink(r))
           + td("CMED", confirmTag(r.confirmation))
           + td("Demographics", cmedArrival(r, r.api2_at, "demographics (API 2)"))
@@ -1439,17 +1457,20 @@ function drawStateFilters() {
   const c = (LAST && LAST.confirmation.totals) || {};
   const i = (LAST && LAST.integrity) || {};
   const counts = FACETS ? { "": FACETS.total, ...FACETS } : {
+    actual_patient: LAST && LAST.volume.actual_patients,
+    short_conv: LAST && LAST.volume.short_conv,
     pending: c.pending, unconfirmed: c.unconfirmed, confirmed: c.confirmed,
     quarantined: i.quarantined_total, stopped_early: i.stopped_early_total,
     on_jabra: i.on_jabra_total, not_jabra: i.not_jabra_total, unarchived: i.unarchived_total,
     uncopied: LAST && LAST.copies.recordings_without_a_cloud_copy,
     refused: c.refused, expired: c.expired, legacy: c.legacy,
   };
-  const order = ["", "pending", "unconfirmed", "confirmed", "quarantined", "stopped_early",
+  const order = ["", "actual_patient", "short_conv", "pending", "unconfirmed", "confirmed", "quarantined", "stopped_early",
                  "on_jabra", "not_jabra", "no_sound", "sound_cut", "unarchived", "uncopied", "refused",
                  "expired", "legacy"]
     // 1 Dec 2026: the sound map is not a data collector's.
-    .filter((s) => !(s === "sound_cut" && PORTAL && PORTAL.role === "collector"));
+    // 5 Dec 2026: nor is Short conv - a collector sees no lengths.
+    .filter((s) => !(["sound_cut", "short_conv"].includes(s) && isCollector()));
   $("stateFilters").innerHTML = order.map((s) => {
     const n = counts[s];
     if (["refused", "expired", "legacy"].includes(s) && !n && STATE !== s) return "";
