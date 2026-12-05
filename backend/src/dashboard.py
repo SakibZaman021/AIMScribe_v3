@@ -177,7 +177,8 @@ async def _volume(conn, start: date, end: date, clinic: Optional[str]) -> Dict[s
     # counted on the same rows as the total.
     seen = await conn.fetchrow(f"""
         SELECT count(*) FILTER (WHERE {ACTUAL_PATIENT}) AS actual,
-               count(*) FILTER (WHERE {SHORT_CONV}) AS short
+               count(*) FILTER (WHERE {SHORT_CONV}) AS short,
+               count(*) FILTER (WHERE {REPEAT}) AS repeat
           FROM sessions s
          WHERE s.session_date BETWEEN $1 AND $2
            AND ($3::text[] IS NULL OR s.hospital_id = ANY($3::text[]))
@@ -187,6 +188,7 @@ async def _volume(conn, start: date, end: date, clinic: Optional[str]) -> Dict[s
     return {
         "actual_patients": int(seen["actual"] or 0) if seen else 0,
         "short_conv": int(seen["short"] or 0) if seen else 0,
+        "repeat_recordings": int(seen["repeat"] or 0) if seen else 0,
         "total_recordings": sum(r["recordings"] for r in rows),
         "total_hours": round(sum(float(r["hours"]) for r in rows), 2),
         "by_day": tidy(by_day),
@@ -626,6 +628,9 @@ ACTUAL_PATIENT = (
     "AND (o.opened_at, o.session_id) < (s.opened_at, s.session_id)))))")
 RECORDING_STATES["actual_patient"] = ACTUAL_PATIENT
 RECORDING_STATES["short_conv"] = SHORT_CONV
+# Repeat recording: every other recording of a visit - not its actual-patient one.
+REPEAT = f"(NOT {ACTUAL_PATIENT})"
+RECORDING_STATES["repeat"] = REPEAT
 _CONFIRMATIONS = ("pending", "unconfirmed", "confirmed", "refused", "expired", "legacy")
 
 
@@ -743,7 +748,7 @@ async def recordings(from_date: Optional[str] = Query(None, alias="from"),
 
         confirmed | pending | unconfirmed | refused | expired | legacy
         quarantined | stopped_early | unarchived | uncopied | on_jabra | not_jabra
-        no_sound | sound_cut | actual_patient | short_conv
+        no_sound | sound_cut | actual_patient | short_conv | repeat
 
     `find` (26 Nov 2026): a patient ID or a visit ID, exactly.
     `shift` (26 Nov 2026): morning | evening, by when the recording opened.
