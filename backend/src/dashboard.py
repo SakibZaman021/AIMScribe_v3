@@ -821,10 +821,17 @@ async def recordings(from_date: Optional[str] = Query(None, alias="from"),
                        AS doctor_events,
                    -- 1 Dec 2026: the sound map (057), and until it is made, the
                    -- seconds of whole silent pieces after the sound began.
+                   -- 9 Dec 2026: with the figures usable minutes are made of.
                    (SELECT json_build_object('worst', m.worst, 'lost_seconds', m.lost_seconds,
                                              'first_lost_at', m.first_lost_at,
-                                             'source', m.source)
+                                             'source', m.source, 'seconds', m.seconds,
+                                             'to_end_seconds', m.to_end_seconds,
+                                             'lead_seconds', CASE WHEN m.track IS NULL THEN 0
+                                                 ELSE length(m.track)
+                                                      - length(ltrim(m.track, '\\xff'::bytea)) END)
                       FROM sound_maps m WHERE m.session_id = s.session_id) AS sound_map,
+                   (SELECT m.track FROM sound_maps m WHERE m.session_id = s.session_id)
+                       AS sound_track,
                    (SELECT COALESCE(sum(q.duration_seconds), 0) FROM segments q
                      WHERE q.session_id = s.session_id AND q.rms_mean < 4
                        AND EXISTS (SELECT 1 FROM segments p WHERE p.session_id = s.session_id
@@ -885,7 +892,7 @@ def for_collector(row: Dict[str, Any]) -> Dict[str, Any]:
     minutes, no place in the audio, no sound map. Their alerts are unchanged.
     """
     return {**row, "minutes": None, "paused_minutes": None, "sound": None,
-            "short_conv": None,
+            "short_conv": None, "usable": None, "speech": None,
             "pause_list": [{"at": p.get("at"), "open": p.get("open")}
                            for p in row.get("pause_list") or []],
             "doctor_log": [{**e, "audio_seconds": None} for e in row.get("doctor_log") or []]}
@@ -996,19 +1003,35 @@ async def patient_history(patient_ref: str, request: Request,
                       | {s.strip() for v in visits for s in (v.get("recordings") or "").split(",")
                          if s.strip()})
     recorded: Dict[str, Dict[str, Any]] = {}
+    import usability
     if sessions:
         async with _pool().acquire() as conn:
-            for r in await conn.fetch("""
-                SELECT session_id, confirmation, copied_at IS NOT NULL AS copied,
-                       total_duration_seconds, parts_count, local_start, hospital_id
-                  FROM sessions WHERE session_id = ANY($1::text[])
+            for r in await conn.fetch(f"""
+                SELECT s.session_id, s.confirmation, s.copied_at IS NOT NULL AS copied,
+                       s.total_duration_seconds, s.parts_count, s.local_start, s.hospital_id,
+                       s.closed_at IS NOT NULL AS closed,
+                       -- 9 Dec 2026: usable minutes, and the visit's actual-patient one.
+                       {ACTUAL_PATIENT} AS actual_patient, {usability.MAP_SQL} AS sound_map,
+                       {usability.TRACK_SQL} AS sound_track,
+                       (EXISTS (SELECT 1 FROM segments q WHERE q.session_id = s.session_id)
+                        AND NOT EXISTS (SELECT 1 FROM segments q
+                                         WHERE q.session_id = s.session_id
+                                           AND (q.rms_mean IS NULL OR q.rms_mean >= 4)))
+                           AS all_silent
+                  FROM sessions s WHERE s.session_id = ANY($1::text[])
             """, sessions):
                 recorded[r["session_id"]] = {
                     "session_id": r["session_id"], "confirmation": r["confirmation"],
                     "hospital_id": r["hospital_id"],
                     "copied": r["copied"], "parts": r["parts_count"],
                     "minutes": round(float(r["total_duration_seconds"] or 0) / 60, 1),
-                    "local_start": _plain(r["local_start"])}
+                    "local_start": _plain(r["local_start"]),
+                    "actual_patient": bool(r["actual_patient"]),
+                    "usable": usability.for_row(
+                        r["total_duration_seconds"], r["closed"],
+                        json.loads(r["sound_map"]) if isinstance(r["sound_map"], str)
+                        else r["sound_map"], bool(r["all_silent"])),
+                    "speech": usability.speech_row(r["sound_track"])}
     for v in visits:
         ids = {f["recording"] for f in v["files"] if f.get("recording")} \
             | {s.strip() for s in (v.get("recordings") or "").split(",") if s.strip()}
@@ -1127,7 +1150,30 @@ def _recording_row(row) -> Dict[str, Any]:
                           if "object_prefix" in row.keys() else None),
         # 1 Dec 2026: where the sound went, if it did (sound_map.py).
         "sound": _sound(row),
+        # 9 Dec 2026: usable and unusable minutes, and why (usability.py).
+        "usable": _usable(row),
+        # 9 Dec 2026: good / fair / weak speech minutes and the grade A-E.
+        "speech": _speech(row),
     }
+
+
+def _speech(row) -> Optional[Dict[str, Any]]:
+    import usability
+    keys = set(row.keys())
+    return usability.speech_row(row["sound_track"]) if "sound_track" in keys else None
+
+
+def _usable(row) -> Optional[Dict[str, Any]]:
+    """usability.for_row for a listed recording, or None without a sound column."""
+    import usability
+    keys = set(row.keys())
+    if "sound_map" not in keys:
+        return None
+    found = row["sound_map"]
+    if isinstance(found, str):
+        found = json.loads(found)
+    return usability.for_row(row["total_duration_seconds"], row["closed_at"] is not None, found,
+                             bool(row["pieces_all_silent"]) if "pieces_all_silent" in keys else False)
 
 
 def _sound(row) -> Optional[Dict[str, Any]]:
@@ -1683,7 +1729,10 @@ _STATIC = {"dashboard.css": "text/css; charset=utf-8",
            "dashboard.js": "text/javascript; charset=utf-8",
            # 3 Dec 2026: the Insights charts, tried on beta first, now everywhere.
            "insights.css": "text/css; charset=utf-8",
-           "insights.js": "text/javascript; charset=utf-8"}
+           "insights.js": "text/javascript; charset=utf-8",
+           # 9 Dec 2026: Usable audio, for admins and researchers.
+           "usability.css": "text/css; charset=utf-8",
+           "usability.js": "text/javascript; charset=utf-8"}
 
 
 @router.get("/static/{name}", include_in_schema=False)
