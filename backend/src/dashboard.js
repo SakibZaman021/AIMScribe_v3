@@ -1980,7 +1980,7 @@ async function whoAmI() {
     if (me.role === "researcher" || me.role === "admin") {
       $("navWatch").hidden = false;
       loadWatch(true);
-      // 9 Dec 2026: Dibya's consultation audit system, under People.
+      // 9 Dec 2026: the consultation audit system, under People.
       if (me.audit_url && /^https:\/\//.test(me.audit_url)) {
         $("navAudit").href = me.audit_url;
         $("navAudit").hidden = false;
