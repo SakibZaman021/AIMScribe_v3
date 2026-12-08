@@ -353,6 +353,10 @@ async def me(request: Request):
         # 049: a researcher downloads only the hospitals assigned to them.
         import watchers
         answer["download_hospitals"] = await watchers.watched_hospitals(person.email)
+    if person.role in ("admin", "researcher"):
+        # 9 Dec 2026 (the owner): the link to Dibya's consultation audit system,
+        # under People, for admins and researchers only.
+        answer["audit_url"] = audit_url()
     return answer
 
 

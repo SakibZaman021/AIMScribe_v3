@@ -42,6 +42,14 @@
     <a href="#cmed" data-view="cmed" id="navCmed" hidden><span class="ico ico-pc" aria-hidden="true"></span><span class="label">CMED</span></a>
     <a href="#people" data-view="people" id="navPeople" hidden><span class="ico ico-people" aria-hidden="true"></span><span class="label">People</span></a>
   </nav>
+  <!-- 9 Dec 2026: Dibya's consultation audit system, a separate site (port 8444).
+       Admins and researchers only; the address comes from /auth/me. -->
+  <a class="auditcard" id="navAudit" href="#" target="_blank" rel="noopener noreferrer" hidden
+     title="Opens the consultation audit system (Dibya's dashboard) in a new tab">
+    <span class="ac-ico" aria-hidden="true"><span class="ico ico-audit"></span></span>
+    <span class="ac-text"><b>Consultation audit</b><small>Dibya's audit system</small></span>
+    <span class="ac-go" aria-hidden="true"></span>
+  </a>
   <div class="side-foot">
     <span id="who" class="who" hidden></span>
     <div class="side-actions">
@@ -599,11 +607,20 @@
 <!-- 1 Dec 2026: the sound map of one recording (sound_map.py) -->
 <dialog id="soundDialog" class="sounddlg" aria-labelledby="soundTitle">
   <div class="sounddlg-in">
-    <div class="sounddlg-head">
+    <div class="sounddlg-head" id="soundHead" title="Drag this bar to move the window">
+      <span class="smgrip" aria-hidden="true"></span>
       <h2 id="soundTitle">Sound map</h2>
+      <span class="spacer"></span>
       <button type="button" class="ghost" id="soundClose" aria-label="Close">Close</button>
     </div>
     <p id="soundWhere" class="sub2"></p>
+    <!-- 9 Dec 2026: play from any point of the graph (researchers of that
+         hospital and admins; the server checks again). -->
+    <div class="smplay" id="smPlay">
+      <button type="button" class="smplay-btn" id="smPlayBtn" aria-label="Play" title="Play or pause"><span class="ico ico-play" aria-hidden="true"></span></button>
+      <span class="smplay-at" id="smPlayAt">0:00</span>
+      <span class="smplay-msg" id="smPlayMsg"></span>
+    </div>
     <div id="soundBody"></div>
   </div>
 </dialog>

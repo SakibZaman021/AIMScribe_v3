@@ -1872,6 +1872,7 @@ async def test_only_people_on_the_list_get_in_and_the_owner_always_does(dbs, mon
         assert "secure" in signed.headers["set-cookie"].lower()
         me = (await client.get("/auth/me")).json()
         assert (me["email"], me["role"]) == ("owner@uiu.example", "admin")
+        assert me["audit_url"].endswith(":8444/")     # 9 Dec 2026: Dibya's audit system
     try:
         async with dbs.rec.acquire() as conn:
             refused_logged = await conn.fetchval(
