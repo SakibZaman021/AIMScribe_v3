@@ -830,6 +830,8 @@ async def recordings(from_date: Optional[str] = Query(None, alias="from"),
                                                  ELSE length(m.track)
                                                       - length(ltrim(m.track, '\\xff'::bytea)) END)
                       FROM sound_maps m WHERE m.session_id = s.session_id) AS sound_map,
+                   (SELECT m.track FROM sound_maps m WHERE m.session_id = s.session_id)
+                       AS sound_track,
                    (SELECT COALESCE(sum(q.duration_seconds), 0) FROM segments q
                      WHERE q.session_id = s.session_id AND q.rms_mean < 4
                        AND EXISTS (SELECT 1 FROM segments p WHERE p.session_id = s.session_id
@@ -890,7 +892,7 @@ def for_collector(row: Dict[str, Any]) -> Dict[str, Any]:
     minutes, no place in the audio, no sound map. Their alerts are unchanged.
     """
     return {**row, "minutes": None, "paused_minutes": None, "sound": None,
-            "short_conv": None, "usable": None,
+            "short_conv": None, "usable": None, "speech": None,
             "pause_list": [{"at": p.get("at"), "open": p.get("open")}
                            for p in row.get("pause_list") or []],
             "doctor_log": [{**e, "audio_seconds": None} for e in row.get("doctor_log") or []]}
@@ -1010,6 +1012,7 @@ async def patient_history(patient_ref: str, request: Request,
                        s.closed_at IS NOT NULL AS closed,
                        -- 9 Dec 2026: usable minutes, and the visit's actual-patient one.
                        {ACTUAL_PATIENT} AS actual_patient, {usability.MAP_SQL} AS sound_map,
+                       {usability.TRACK_SQL} AS sound_track,
                        (EXISTS (SELECT 1 FROM segments q WHERE q.session_id = s.session_id)
                         AND NOT EXISTS (SELECT 1 FROM segments q
                                          WHERE q.session_id = s.session_id
@@ -1027,7 +1030,8 @@ async def patient_history(patient_ref: str, request: Request,
                     "usable": usability.for_row(
                         r["total_duration_seconds"], r["closed"],
                         json.loads(r["sound_map"]) if isinstance(r["sound_map"], str)
-                        else r["sound_map"], bool(r["all_silent"]))}
+                        else r["sound_map"], bool(r["all_silent"])),
+                    "speech": usability.speech_row(r["sound_track"])}
     for v in visits:
         ids = {f["recording"] for f in v["files"] if f.get("recording")} \
             | {s.strip() for s in (v.get("recordings") or "").split(",") if s.strip()}
@@ -1148,7 +1152,15 @@ def _recording_row(row) -> Dict[str, Any]:
         "sound": _sound(row),
         # 9 Dec 2026: usable and unusable minutes, and why (usability.py).
         "usable": _usable(row),
+        # 9 Dec 2026: good / fair / weak speech minutes and the grade A-E.
+        "speech": _speech(row),
     }
+
+
+def _speech(row) -> Optional[Dict[str, Any]]:
+    import usability
+    keys = set(row.keys())
+    return usability.speech_row(row["sound_track"]) if "sound_track" in keys else None
 
 
 def _usable(row) -> Optional[Dict[str, Any]]:

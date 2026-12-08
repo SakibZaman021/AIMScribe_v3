@@ -20,6 +20,27 @@ One rule, the same everywhere (the sound map's, sound_map.py):
                        lost_seconds: short drops, cuts, and the lost end);
   partial sound a run of 10 s or more after the sound began (cut, to_end).
 
+SPEECH, from the same per-second level (added the same day, the owner: "count
+the speech and the dB, and say which is good and which is worst"). Measured
+on every recording and checked against 1,167 lab transcripts, thresholds set
+on half of the doctors and judged on the other half (report "Audio quality
+measured, v2", 9 Dec 2026):
+
+  floor         the 10th percentile of the recording's seconds with signal
+  active        a second 6 dB or more over that floor (speech, or a sound)
+  good          active and -30 dBFS or louder   (81% of such seconds transcribed)
+  fair          active, -42 to -30 dBFS         (54%)
+  weak          active, below -42 dBFS          (28%)
+  quiet         signal, but not active          (pauses, the room)
+  grade         A: 75%+ of the active seconds good; B 50%+; C 25%+; D less;
+                E: no sound (or under 30 s with signal). Poorly transcribed
+                recordings among unseen doctors: A 0%, B 5%, C 50%, D 91%.
+
+Absolute level is used on purpose: on the Jabra's processed output the
+speech level predicted transcription (AUC 0.88 within one PC) and speech
+over the floor did not (0.51). Valid for this capture chain (recorder
+3.9.12, Jabra Speak2 55); re-check if it changes.
+
 Nothing is removed or changed; this only counts what is stored. Read-only,
 the recordings database only. Data collectors see none of it (they see no
 recording lengths, 1 Dec 2026).
@@ -52,6 +73,85 @@ MAP_SQL = """(SELECT json_build_object(
                   'lead_seconds', CASE WHEN m.track IS NULL THEN 0
                                        ELSE length(m.track) - length(ltrim(m.track, '\\xff'::bytea)) END)
                 FROM sound_maps m WHERE m.session_id = s.session_id)"""
+
+
+NO_SIGNAL = 255
+ACTIVE_DB = 6.0          # over the recording's own floor
+GOOD_DBFS = -30          # and louder
+WEAK_DBFS = -42          # below this
+GRADES = ("A", "B", "C", "D", "E")
+GRADE_WORDS = {"A": "mostly good speech", "B": "half or more good speech",
+               "C": "a quarter or more good speech", "D": "mostly fair or weak speech",
+               "E": "no sound"}
+SPEECH_PARTS = ("good", "fair", "weak", "quiet", "no_signal")
+
+
+def _nth(hist: List[int], k: int) -> int:
+    """The k-th smallest byte (0-based) of a histogram of bytes 0..254."""
+    seen = 0
+    for b in range(255):
+        seen += hist[b]
+        if seen > k:
+            return b
+    return 254
+
+
+def speech(track: Optional[bytes]) -> Optional[Dict[str, Any]]:
+    """
+    One recording's per-second level track -> seconds of good / fair / weak
+    speech, quiet seconds, no-signal seconds, its floor and its grade; None
+    without a track. Pure Python (a byte histogram), the same arithmetic as
+    the report's numpy (10th percentile with linear interpolation).
+    """
+    if not track:
+        return None
+    track = bytes(track)
+    hist = [0] * 256
+    for b, n in _count(track).items():
+        hist[b] = n
+    total = len(track)
+    no_signal = hist[NO_SIGNAL]
+    sig = total - no_signal
+    out = {"seconds": total, "no_signal": no_signal, "good": 0, "fair": 0, "weak": 0,
+           "quiet": sig, "floor_dbfs": None, "grade": "E"}
+    if sig < 30 or no_signal >= 0.95 * total:
+        return out
+    pos = 0.1 * (sig - 1)
+    lo, hi = int(pos), min(sig - 1, int(pos) + 1)
+    a, b = _nth(hist, lo), _nth(hist, hi)
+    floor = (a + (b - a) * (pos - lo)) - 100.0
+    first_active = floor + ACTIVE_DB + 100.0          # as a byte value
+    good_b, weak_b = GOOD_DBFS + 100, WEAK_DBFS + 100
+    for v in range(255):
+        n = hist[v]
+        if not n or v < first_active:
+            continue
+        key = "good" if v >= good_b else "fair" if v >= weak_b else "weak"
+        out[key] += n
+    active = out["good"] + out["fair"] + out["weak"]
+    out["quiet"] = sig - active
+    out["floor_dbfs"] = round(floor, 1)
+    share = out["good"] / active if active else 0.0
+    out["grade"] = "A" if share >= 0.75 else "B" if share >= 0.5 else "C" if share >= 0.25 else "D"
+    return out
+
+
+def _count(track: bytes):
+    from collections import Counter
+    return Counter(track)
+
+
+def speech_row(track: Optional[bytes]) -> Optional[Dict[str, Any]]:
+    """The per-recording block: minutes of each part, and the grade."""
+    s = speech(track)
+    if s is None:
+        return None
+    return {"grade": s["grade"], "grade_words": GRADE_WORDS[s["grade"]],
+            "floor_dbfs": s["floor_dbfs"],
+            **{f"{k}_minutes": round(s[k] / 60.0, 2) for k in SPEECH_PARTS}}
+
+
+TRACK_SQL = "(SELECT m.track FROM sound_maps m WHERE m.session_id = s.session_id)"
 
 
 def judge(seconds: Optional[float], closed: bool, sound_map: Optional[Dict[str, Any]],
@@ -126,7 +226,8 @@ def _blank() -> Dict[str, Any]:
     return {"recordings": 0, "open": 0, "seconds": 0.0, "actual": 0, "repeat": 0,
             "repeat_seconds": 0.0, "repeat_minutes": [], "short": 0, "no_sound": 0,
             "partial": 0, "full": 0, "measuring": 0, "usable": 0.0, "unusable": 0.0,
-            "reasons": dict.fromkeys(REASONS, 0.0)}
+            "reasons": dict.fromkeys(REASONS, 0.0),
+            "speech": dict.fromkeys(SPEECH_PARTS, 0), "grades": dict.fromkeys(GRADES, 0)}
 
 
 def _add(acc: Dict[str, Any], r) -> None:
@@ -145,6 +246,11 @@ def _add(acc: Dict[str, Any], r) -> None:
         acc["repeat_seconds"] += seconds
         acc["repeat_minutes"].append(seconds / 60.0)
     acc["short"] += seconds < SHORT_SECONDS
+    sp = speech(r.get("track")) if hasattr(r, "get") else speech(r["track"])
+    if sp is not None:
+        for k in SPEECH_PARTS:
+            acc["speech"][k] += sp[k]
+        acc["grades"][sp["grade"]] += 1
     if j["sound"] in ("no_sound", "partial", "full"):
         acc[j["sound"]] += 1
     if j["state"] == "measuring":
@@ -170,6 +276,11 @@ def _finish(acc: Dict[str, Any]) -> Dict[str, Any]:
         "usable_hours": _hours(acc["usable"]), "unusable_hours": _hours(acc["unusable"]),
         "usable_pct": round(100.0 * acc["usable"] / judged, 1) if judged else None,
         "reasons_hours": {k: _hours(v) for k, v in acc["reasons"].items()},
+        # the speech, by level (seconds of the per-second track)
+        "speech_hours": {k: _hours(v) for k, v in acc["speech"].items()},
+        "good_pct": (round(100.0 * acc["speech"]["good"] / sum(acc["speech"].values()), 1)
+                     if sum(acc["speech"].values()) else None),
+        "grades": dict(acc["grades"]),
     }
 
 
@@ -185,7 +296,9 @@ def build(rows, by_doctor: bool = False) -> Dict[str, Any]:
             _add(docs[(r["hospital_id"], r["doctor_id"])], r)
     out = {"totals": _finish(total),
            "hospitals": [{"hospital_id": h, **_finish(a)} for h, a in sorted(per.items())],
-           "reasons": [{"why": k, "words": WORDS[k]} for k in REASONS]}
+           "reasons": [{"why": k, "words": WORDS[k]} for k in REASONS],
+           "grade_words": GRADE_WORDS,
+           "lines": {"active_db_over_floor": ACTIVE_DB, "good_dbfs": GOOD_DBFS, "weak_dbfs": WEAK_DBFS}}
     if by_doctor:
         out["doctors"] = sorted(({"hospital_id": h, "doctor_id": d, **_finish(a)}
                                  for (h, d), a in docs.items()),
@@ -214,7 +327,7 @@ async def usability(request: Request,
                    COALESCE(s.total_duration_seconds, 0) AS seconds,
                    s.closed_at IS NOT NULL AS closed,
                    {dashboard.ACTUAL_PATIENT} AS actual,
-                   {MAP_SQL} AS sound_map,
+                   {MAP_SQL} AS sound_map, {TRACK_SQL} AS track,
                    (EXISTS (SELECT 1 FROM segments q WHERE q.session_id = s.session_id)
                     AND NOT EXISTS (SELECT 1 FROM segments q WHERE q.session_id = s.session_id
                                       AND (q.rms_mean IS NULL OR q.rms_mean >= 4))) AS all_silent
@@ -225,8 +338,11 @@ async def usability(request: Request,
         """, start, end, clinic)
     rows = [{**dict(r), "sound_map": _json(r["sound_map"])} for r in rows]
     single = bool(clinic) and len(clinic) == 1
-    return {"from": start.isoformat(), "to": end.isoformat(),
-            **build(rows, by_doctor=single)}
+    # Grading every second is about 0.15 ms a recording: off the event loop,
+    # so a month's range never holds up the rest of the dashboard.
+    import asyncio
+    answer = await asyncio.to_thread(build, rows, single)
+    return {"from": start.isoformat(), "to": end.isoformat(), **answer}
 
 
 def _json(value):
@@ -236,4 +352,5 @@ def _json(value):
     return value
 
 
-__all__ = ["router", "judge", "for_row", "build", "MAP_SQL", "REASONS", "WORDS"]
+__all__ = ["router", "judge", "for_row", "build", "speech", "speech_row", "MAP_SQL", "TRACK_SQL",
+           "REASONS", "WORDS", "GRADES", "GRADE_WORDS", "SPEECH_PARTS"]

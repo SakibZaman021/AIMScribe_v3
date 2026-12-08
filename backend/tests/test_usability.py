@@ -85,13 +85,55 @@ def test_the_row_block_is_in_minutes_with_words():
                              "minutes": 1}]
 
 
+# ---- the speech, by level, and the grade ----
+
+def _track(*parts):
+    """(dBFS or None for no signal, seconds) ... -> a per-second track."""
+    out = bytearray()
+    for level, n in parts:
+        out += bytes([255 if level is None else level + 100]) * n
+    return bytes(out)
+
+
+def test_speech_is_counted_over_the_rooms_own_level_and_split_by_loudness():
+    # room at -55 dBFS for 40 s; speech at -25 (good) 40 s, -35 (fair) 15 s, -45 (weak) 5 s; 10 s cut
+    s = usability.speech(_track((-55, 40), (-25, 40), (-35, 15), (-45, 5), (None, 10)))
+    assert s["floor_dbfs"] == -55.0
+    assert (s["good"], s["fair"], s["weak"], s["quiet"], s["no_signal"]) == (40, 15, 5, 40, 10)
+    assert s["grade"] == "B"                      # 40 of 60 active seconds good: 67%
+    assert sum(s[k] for k in usability.SPEECH_PARTS) == s["seconds"] == 110
+
+
+def test_a_sound_only_just_above_the_room_is_not_speech():
+    s = usability.speech(_track((-55, 50), (-50, 50)))
+    assert s["good"] + s["fair"] + s["weak"] == 0 or s["floor_dbfs"] >= -55
+    s = usability.speech(_track((-55, 50), (-49, 50)))       # 6 dB over: active
+    assert s["weak"] == 50 and s["grade"] == "D"
+
+
+def test_grades_from_the_share_of_good_speech():
+    room = (-55, 20)
+    assert usability.speech(_track(room, (-20, 80)))["grade"] == "A"
+    assert usability.speech(_track(room, (-20, 40), (-40, 40)))["grade"] == "B"
+    assert usability.speech(_track(room, (-20, 20), (-40, 60)))["grade"] == "C"
+    assert usability.speech(_track(room, (-20, 10), (-40, 70)))["grade"] == "D"
+    assert usability.speech(_track((None, 100), (-30, 4)))["grade"] == "E"   # no sound
+    assert usability.speech(_track((-20, 20)))["grade"] == "E"               # under 30 s
+    assert usability.speech(b"") is None
+
+
+def test_the_row_block_is_in_minutes():
+    r = usability.speech_row(_track((-55, 60), (-25, 120)))
+    assert r["grade"] == "A" and r["good_minutes"] == 2.0 and r["quiet_minutes"] == 1.0
+
+
 # ---- many recordings ----
 
 def _row(hospital="H1", doctor="D1", *, seconds=600, closed=True, actual=True,
-         sound_map=None, all_silent=False):
+         sound_map=None, all_silent=False, track=None):
     return {"hospital_id": hospital, "doctor_id": doctor, "seconds": seconds, "closed": closed,
             "actual": actual, "sound_map": sound_map if sound_map is not None else _map(),
-            "all_silent": all_silent}
+            "all_silent": all_silent, "track": track}
 
 
 def test_the_totals_per_hospital_and_per_doctor():
@@ -116,8 +158,19 @@ def test_the_totals_per_hospital_and_per_doctor():
     assert t["reasons_hours"]["no_sound"] == round(300 / 3600, 1)
     h1 = next(h for h in x["hospitals"] if h["hospital_id"] == "H1")
     assert h1["recordings"] == 6
+    assert t["grades"] == dict.fromkeys(usability.GRADES, 0)     # no tracks given: nothing graded
     assert {(d["hospital_id"], d["doctor_id"]) for d in x["doctors"]} == {
         ("H1", "D1"), ("H1", "D2"), ("H2", "D1")}
+
+
+def test_speech_hours_and_grades_add_up():
+    rows = [_row(track=_track((-55, 1800), (-25, 1800))),        # A
+            _row(track=_track((-55, 1800), (-40, 1800))),        # D
+            _row(track=_track((None, 3600)))]                    # E
+    t = usability.build(rows)["totals"]
+    assert t["grades"] == {"A": 1, "B": 0, "C": 0, "D": 1, "E": 1}
+    assert t["speech_hours"] == {"good": 0.5, "fair": 0.5, "weak": 0.0, "quiet": 1.0, "no_signal": 1.0}
+    assert t["good_pct"] == round(100 * 1800 / 10800, 1)
 
 
 def test_nothing_recorded_is_empty_not_an_error():
@@ -128,9 +181,10 @@ def test_nothing_recorded_is_empty_not_an_error():
 
 # ---- what a data collector sees ----
 
-def test_a_collector_never_sees_usable_minutes():
-    row = {"minutes": 9.5, "usable": {"usable_minutes": 9}}
-    assert dashboard.for_collector(row)["usable"] is None
+def test_a_collector_never_sees_usable_minutes_or_speech():
+    row = {"minutes": 9.5, "usable": {"usable_minutes": 9}, "speech": {"grade": "A"}}
+    out = dashboard.for_collector(row)
+    assert out["usable"] is None and out["speech"] is None
 
 
 @pytest.mark.asyncio
@@ -191,16 +245,16 @@ async def test_the_usability_query_on_postgres(dbs, monkeypatch):
     tag = uuid.uuid4().hex[:6].upper()
     clinic = f"USE_{tag}"
     await repo.upsert_hospital(clinic, clinic, "Asia/Dhaka")
-    sound, silent = bytes([60]), bytes([255])
+    sound, room, silent = bytes([75]), bytes([45]), bytes([255])     # -25 dBFS, -55 dBFS, none
     async with dbs.rec.acquire() as conn:
         # 120 s: 5 s silent start, sound, a 20 s cut, sound to the end
         a = await _recording(conn, device, clinic=clinic, doctor=f"D{tag}", patient=f"P1{tag}",
                              visit=f"VIS-{tag}", rms=[640.0, 812.5])
-        await _close(conn, a, 120, silent * 5 + sound * 50 + silent * 20 + sound * 45, "cut", 20)
+        await _close(conn, a, 120, silent * 5 + room * 20 + sound * 30 + silent * 20 + sound * 45, "cut", 20)
         # the same visit again, shorter: a repeat, and short
         b = await _recording(conn, device, clinic=clinic, doctor=f"D{tag}", patient=f"P1{tag}",
                              visit=f"VIS-{tag}", rms=[640.0])
-        await _close(conn, b, 40, sound * 40, "none")
+        await _close(conn, b, 40, room * 10 + sound * 30, "none")
         # no sound at all, judged from the pieces (no map yet)
         c = await _recording(conn, device, clinic=clinic, doctor=f"D{tag}", patient=f"P2{tag}",
                              rms=[0.0, 0.0])
@@ -223,3 +277,6 @@ async def test_the_usability_query_on_postgres(dbs, monkeypatch):
         "silent_gaps": round(20 / 60, 2), "silent_start": round(5 / 60, 2)}
     assert rows[b]["reasons"][0]["why"] == "too_short"
     assert rows[c]["reasons"][0]["why"] == "no_sound" and rows[c]["usable_minutes"] == 0
+    speech = {r["session_id"]: r["speech"] for r in listed["recordings"]}
+    assert speech[a]["grade"] == "A" and speech[c] is None        # c has no map yet
+    assert t["grades"]["A"] == 2 and t["speech_hours"]["no_signal"] == round(25 / 3600, 1)

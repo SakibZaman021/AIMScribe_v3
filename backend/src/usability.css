@@ -29,6 +29,27 @@
 .u-too_short { background: var(--u-short); }
 .u-silent_start { background: var(--u-start); }
 
+/* speech by level and grades (9 Dec 2026) */
+:root { --s-good: #0d9488; --s-fair: #d97706; --s-weak: #b91c1c; --s-quiet: #cbd5e1; --s-none: #475569;
+  --g-A: #0d9488; --g-B: #5eb8ae; --g-C: #d97706; --g-D: #b91c1c; --g-E: #94a3b8; }
+:root[data-theme="dark"] { --s-good: #2dd4bf; --s-quiet: #475569; --s-none: #94a3b8; --g-A: #2dd4bf; --g-B: #0f766e; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --s-good: #2dd4bf; --s-quiet: #475569; --s-none: #94a3b8; --g-A: #2dd4bf; --g-B: #0f766e; }
+}
+.s-good { background: var(--s-good); }
+.s-fair { background: var(--s-fair); }
+.s-weak { background: var(--s-weak); }
+.s-quiet { background: var(--s-quiet); }
+.s-no_signal { background: var(--s-none); }
+.g-A { background: var(--g-A); }
+.g-B { background: var(--g-B); }
+.g-C { background: var(--g-C); }
+.g-D { background: var(--g-D); }
+.g-E { background: var(--g-E); }
+.uaudio h4.usub { margin-top: 14px; }
+.ugrade { display: inline-block; min-width: 18px; padding: 0 5px; border-radius: 4px; color: #fff;
+  font-size: 11px; font-weight: 700; text-align: center; margin-right: 4px; }
+
 /* one bar of minutes; 2 px gaps between the parts */
 .ubar { display: flex; gap: 2px; height: 22px; border-radius: 6px; overflow: hidden;
   background: var(--surface-2); }
