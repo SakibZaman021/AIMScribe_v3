@@ -1307,6 +1307,16 @@ function cmedArrival(r, iso, what) {
 }
 
 /* 20 Nov: each pause - when it began and how long - without the reason. */
+// 9 Dec 2026 (usability.py): a finished recording's usable minutes, when any
+// minute of it is not usable, with every reason on hover. Never for collectors
+// (the server sends them nothing).
+function usableLine(u) {
+  if (!u || u.state !== "measured" || !u.unusable_minutes) return "";
+  const t = (m) => mmss(Math.round((m || 0) * 60));
+  const why = (u.reasons || []).map((x) => `${x.words}: ${t(x.minutes)}`).join(" · ");
+  return `<span class="uline" data-tip="${esc(`Not usable ${t(u.unusable_minutes)} - ${why}`)}">`
+    + `usable <b>${t(u.usable_minutes)}</b></span>`;
+}
 function pauseLine(r) {
   const list = r.pause_list || [];
   if (!list.length) return "";
@@ -1390,7 +1400,7 @@ function recordingsTable(list) {
                    "This visit has a longer recording; that one is counted under Actual patients. This one stays stored.")}</span>` : ""))
           + (showLength ? td("Length", `${num(r.minutes || 0)} min`
                + (r.short_conv ? `<span class="tags sub2">${tag("warn", "Short", "Shorter than 1.5 minutes.")}</span>` : "")
-               + pauseLine(r), "num") : "")
+               + pauseLine(r) + usableLine(r.usable), "num") : "")
           + td("Microphone", micTag(r.microphone) + soundLink(r))
           + td("CMED", confirmTag(r.confirmation))
           + td("Demographics", cmedArrival(r, r.api2_at, "demographics (API 2)"))
@@ -2858,7 +2868,10 @@ function visitCard(v) {
         ? ` <span class="hint">Not your hospital</span>`
       : ` <a class="copy dl" href="${esc(base)}/audio">Audio (WAV)</a>` + record;
     return `<div class="prec">${confirmTag(r.confirmation)} <span class="mono">${esc(r.session_id)}</span>`
-      + ` <span class="hint">${esc(String(r.local_start || "").slice(0, 5))} · ${num(r.minutes || 0)} min</span>${links}</div>`;
+      + ` <span class="hint">${esc(String(r.local_start || "").slice(0, 5))} · ${num(r.minutes || 0)} min</span>`
+      // 9 Dec 2026: repeat recordings and usable minutes, as in Recordings.
+      + (r.actual_patient === false ? ` ${tag("quiet", "Repeat", "This visit has a longer recording.")}` : "")
+      + usableLine(r.usable) + `${links}</div>`;
   }).join("");
   const visitDl = v.visit_id && !(PORTAL && PORTAL.role === "cmed")       // 049: no CSV
     ? `<button type="button" class="ghost small" data-pcsv="visits" data-visit="${esc(v.visit_id)}">This visit (CSV)</button>`

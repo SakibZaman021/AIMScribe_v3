@@ -1,0 +1,60 @@
+/* Usable audio (usability.js), 9 Dec 2026. Uses insights.css's card and
+   headline-number classes (.bcard, .bkpis, .bkpi, .bnote) and dashboard.css's
+   tokens, so light and dark both work. One colour per reason, the same in
+   the bar, the legend, the per-hospital rows and the recording rows. */
+
+:root {
+  --u-usable: #0d9488;
+  --u-no_sound: var(--bad);
+  --u-gaps: #d97706;
+  --u-end: #9f1239;
+  --u-short: #94a3b8;
+  --u-start: #cbd5e1;
+}
+:root[data-theme="dark"] { --u-usable: #2dd4bf; --u-start: #475569; --u-end: #fb7185; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --u-usable: #2dd4bf; --u-start: #475569; --u-end: #fb7185; }
+}
+
+.uaudio { margin-bottom: 16px; }
+.uaudio[hidden] { display: none; }
+.uaudio h4 { font-size: 13px; font-weight: 650; margin: 0 0 8px; color: var(--ink); }
+.uaudio .body > .bcard { margin-bottom: 14px; }
+.uaudio .bnote { font-size: 12px; color: var(--muted); margin: -4px 0 10px; line-height: 1.45; }
+
+.u-usable { background: var(--u-usable); }
+.u-no_sound { background: var(--u-no_sound); }
+.u-silent_gaps { background: var(--u-gaps); }
+.u-lost_to_end { background: var(--u-end); }
+.u-too_short { background: var(--u-short); }
+.u-silent_start { background: var(--u-start); }
+
+/* one bar of minutes; 2 px gaps between the parts */
+.ubar { display: flex; gap: 2px; height: 22px; border-radius: 6px; overflow: hidden;
+  background: var(--surface-2); }
+.ubar i { display: block; height: 100%; min-width: 2px; }
+.ubar.small { height: 10px; min-width: 120px; border-radius: 4px; }
+.ulegend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 10px 0 4px; font-size: 13px;
+  color: var(--ink); }
+.ulg { display: inline-flex; align-items: center; gap: 6px; }
+.ulg .sw { width: 12px; height: 12px; border-radius: 3px; flex: none; }
+.ulg em { font-style: normal; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* the per-hospital / per-doctor table */
+.utable { overflow-x: auto; }
+.utable table { width: 100%; border-collapse: collapse; font-size: 13px;
+  font-variant-numeric: tabular-nums; }
+.utable th, .utable td { padding: 6px 8px; text-align: right; border-bottom: 1px solid var(--line);
+  white-space: nowrap; }
+.utable thead th { font-size: 12px; font-weight: 600; color: var(--muted); }
+.utable th[scope="row"], .utable th.uname { text-align: left; font-weight: 600; color: var(--ink); }
+.utable td.ucell { width: 22%; min-width: 130px; }
+.utable td.upct.warn { color: var(--warn-ink); font-weight: 650; }
+.utable td.upct.bad { color: var(--bad-ink); font-weight: 650; }
+.ulink { background: none; border: 0; padding: 0; font: inherit; font-weight: 600;
+  color: var(--accent); cursor: pointer; text-align: left; }
+.ulink:hover { text-decoration: underline; }
+
+/* a recording's own line (Recordings table, Patients page) */
+.uline { display: block; font-size: 12px; color: var(--muted); }
+.uline b { font-weight: 600; color: var(--ink-2); }
