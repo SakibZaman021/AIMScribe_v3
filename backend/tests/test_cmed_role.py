@@ -78,6 +78,7 @@ async def test_cmed_staff_download_the_record_never_the_audio_and_change_nothing
         await _sign_in(client)
         me = (await client.get("/auth/me")).json()
         assert me["role"] == "cmed" and "download_hospitals" not in me
+        assert "audit_url" not in me                       # admins and researchers only
 
         # The clinical record of any hospital: yes.
         got = await client.get(f"/api/v2/dashboard/recordings/{sid}/record", headers=SAME)
