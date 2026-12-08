@@ -851,3 +851,67 @@ a.soundlink { cursor: pointer; text-decoration: underline; text-underline-offset
   .smwhat td { border: 0; padding: 2px 6px; }
   .smwhat td.cause { grid-column: 1 / -1; }
 }
+
+/* ============================================================
+   9 Dec 2026 (the owner): the sound graph for every recording, playable from
+   any point, in a window that does not block the page and is dragged by its
+   top bar; and the link to Dibya's consultation audit system under People.
+   ============================================================ */
+.sounddlg[open] { position: fixed; inset: auto; margin: 0; z-index: 60;
+  max-height: calc(100vh - 16px); overflow: auto; overscroll-behavior: contain;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, .28), 0 2px 6px rgba(0, 0, 0, .12); }
+.sounddlg-head { cursor: move; user-select: none; touch-action: none; margin: -6px -8px 0;
+  padding: 6px 8px; border-radius: 8px; }
+.sounddlg-head:hover { background: var(--surface-2); }
+.sounddlg.dragging { opacity: .96; }
+.sounddlg.dragging .sounddlg-head { background: var(--surface-3); cursor: grabbing; }
+.sounddlg-head button { cursor: pointer; }
+.smgrip { width: 10px; height: 18px; flex: none; opacity: .55;
+  background: radial-gradient(circle, var(--sm-muted) 1.3px, transparent 1.6px) 0 0 / 5px 6px; }
+
+.smplay { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 10px;
+  border: 1px solid var(--sm-line); border-radius: 8px; background: var(--surface-2); }
+.smplay.off { background: transparent; border-style: dashed; }
+.smplay-btn { width: 34px; height: 34px; border-radius: 50%; border: 0; flex: none; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--accent); color: var(--on-accent); }
+.smplay-btn:hover { filter: brightness(1.08); }
+.smplay-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.smplay-btn .ico { width: 16px; height: 16px; }
+.smplay-btn[hidden], .smplay-at[hidden] { display: none; }
+.smplay-at { font: 600 14px var(--mono); font-variant-numeric: tabular-nums; min-width: 44px; }
+.smplay-msg { font-size: 13px; color: var(--sm-muted); flex: 1 1 220px; min-width: 0; }
+.smplay-msg.bad { color: var(--sm-red); font-weight: 500; }
+.smhead { stroke: var(--accent); stroke-width: 2; opacity: 0; pointer-events: none; }
+.smhead.on { opacity: 1; }
+.smplayhint { color: #7ee0d2; }
+a.soundlink.graph { text-decoration: none; }
+a.soundlink.graph:hover, a.soundlink.graph:focus-visible { text-decoration: underline; }
+
+.ico-audit { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='5' y='4' width='14' height='17' rx='2'/%3E%3Cpath d='M9 2.8h6v3H9z'/%3E%3Cpath d='M8.6 13.2l2.3 2.3 4.6-4.8'/%3E%3C/svg%3E"); }
+.auditcard { display: flex; align-items: center; gap: 10px; margin: 14px 2px 0; padding: 10px 10px;
+  border-radius: 10px; text-decoration: none; color: var(--ink);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+  background: linear-gradient(135deg, var(--accent-soft), var(--surface) 85%);
+  transition: border-color .15s, box-shadow .15s, transform .15s; }
+.auditcard[hidden] { display: none; }
+.auditcard:hover { border-color: var(--accent); box-shadow: 0 4px 14px rgba(15, 118, 110, .16);
+  transform: translateY(-1px); }
+.auditcard:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.ac-ico { width: 32px; height: 32px; border-radius: 8px; flex: none; display: inline-flex;
+  align-items: center; justify-content: center; background: var(--accent); color: var(--on-accent); }
+.ac-ico .ico { width: 18px; height: 18px; }
+.ac-text { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; line-height: 1.25; }
+.ac-text b { font-size: 13px; font-weight: 650; }
+.ac-text small { font-size: 11.5px; color: var(--muted); }
+.ac-go { width: 14px; height: 14px; flex: none; color: var(--accent-ink); background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 17L17 7M9 7h8v8'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 17L17 7M9 7h8v8'/%3E%3C/svg%3E") center / contain no-repeat; }
+@media (max-width: 900px) {
+  .auditcard { margin: 0; padding: 5px 8px; flex: none; gap: 6px; }
+  .ac-ico { width: 24px; height: 24px; border-radius: 6px; }
+  .ac-ico .ico { width: 14px; height: 14px; }
+  .ac-text small { display: none; }
+}
+@media (max-width: 640px) { .ac-text { display: none; } }
+@media (prefers-reduced-motion: reduce) { .auditcard { transition: none; } .auditcard:hover { transform: none; } }

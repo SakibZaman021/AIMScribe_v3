@@ -507,12 +507,9 @@ async def sound_map(session_id: str, request: Request,
     """
     if len(session_id) > 64:
         raise HTTPException(status_code=404, detail="no such recording")
-    import dashboard
-    if await dashboard.is_collector(request):
-        # 1 Dec 2026 (the owner): a data collector sees no trace of what a
-        # recording holds - its alerts tell them what to fix.
-        raise HTTPException(status_code=403, detail="The sound map is for researchers "
-                                                    "and admins.")
+    # 9 Dec 2026 (the owner): a data collector sees the sound graph of their own
+    # hospitals' recordings too (hospital_scope below). Playing and downloading
+    # stay refused to them by downloads.may_download, on the server.
     async with _pool().acquire() as conn:
         s = await conn.fetchrow("""
             SELECT s.session_id, s.hospital_id, s.doctor_id, s.patient_id, s.opened_at,

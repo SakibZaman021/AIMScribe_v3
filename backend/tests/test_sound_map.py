@@ -465,9 +465,10 @@ async def test_the_dashboard_shows_a_link_only_on_a_recording_that_lost_its_soun
                 assert r["paused_minutes"] is None
                 assert all(p.get("minutes") is None for p in r["pause_list"])
                 assert all(e["audio_seconds"] is None for e in r["doctor_log"])
-            with pytest.raises(Exception) as refused:
-                await sound_map.sound_map(cut, request=asked, scope=None)
-            assert getattr(refused.value, "status_code", None) == 403
+            # 9 Dec 2026 (the owner): a collector sees the sound graph; playing and
+            # downloading stay refused (downloads.may_download).
+            seen_map = await sound_map.sound_map(cut, request=asked, scope=None)
+            assert seen_map["session_id"] == cut and len(seen_map["levels"]) == 90
         finally:
             portal.person_for = real_person_for
         only = await dashboard.recordings(patient_id=patient, state="sound_cut", scope=None)

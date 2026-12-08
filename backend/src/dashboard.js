@@ -23,7 +23,7 @@ const STALE_SECONDS = 90;   // the "updated" pill turns amber after this
 const $ = (id) => document.getElementById(id);
 // 26 Nov 2026: the recording player's state (the player is at the end of this file).
 let REC_LIST = [];
-const PLAYER = { sid: null, part: null, row: null, dragging: false };
+const PLAYER = { sid: null, part: null, row: null, dragging: false, seekTo: null };
 // Local date, not UTC: in Dhaka toISOString() puts everything before 6 am on
 // the previous day.
 const ymd = (d) => {
@@ -960,7 +960,15 @@ function recordUrl(r) {
    Nothing is added to a row that kept its sound. */
 function soundLink(r) {
   const s = r.sound;
-  if (!s) return "";
+  if (!s) {
+    // 9 Dec 2026 (the owner): every recording's sound graph, not only the ones
+    // that lost their sound - a quiet link, the same pop-up.
+    if (!(Number(r.segments) > 0) && !r.archived) return "";
+    const tip = "Open the sound graph: the level each second"
+      + (mayListen(r) ? ". Click a point on it to play from there" : "");
+    return `<span class="soundline"><a class="tag quiet soundlink graph" role="button" tabindex="0" `
+      + `data-soundmap="${esc(r.session_id)}" title="${esc(tip)}">Sound graph \u2197</a></span>`;
+  }
   const tone = ["cut", "to_end", "no_sound"].includes(s.worst) ? "bad" : "warn";
   const tip = s.measured ? "Open the sound map: where the sound went"
     : "Estimated from whole silent pieces until the sound map is made. Open it";
@@ -1167,6 +1175,7 @@ function soundMapHtml(m) {
     const ex = x(Math.min(n, e.at));
     g += `<path d="M${ex},${laneE - 6}L${ex + 5},${laneE}L${ex},${laneE + 6}L${ex - 5},${laneE}Z" class="smdia ${smKind(e.kind)}"/>`;
   });
+  g += `<line id="smHead" x1="0" x2="0" y1="${T - 4}" y2="${laneE + 8}" class="smhead"/>`;
   g += `<rect id="smHov" x="0" y="${T}" width="0" height="${laneE + 8 - T}" class="smhov"/>`
     + `<rect id="smHit" x="${L}" y="${T}" width="${W - L - R}" height="${laneE + 8 - T}" fill="transparent" class="smhit"/>`;
   const svg = `<div class="smbox"><div class="smscroll"><svg id="smSvg" class="smsvg" viewBox="0 0 ${W} ${H}" `
@@ -1176,7 +1185,7 @@ function soundMapHtml(m) {
     + `<span><i class="sw tick silent"></i>silent piece</span>`
     + ((m.pieces || []).some((p) => p.missing) ? `<span><b class="smbad">×</b>piece never arrived</span>` : "")
     + `<span><i class="dia alert"></i>log entry: see the log below</span>`
-    + `<span>Drag across the map to read each second.</span></div>`;
+    + `<span>Drag across the map to read each second${SM.canPlay ? "; click a point to play from there" : ""}.</span></div>`;
   return soundVerdict(m, md) + soundChips(md) + svg + lanes + soundHappened(m, md) + soundLog(m)
     + `<p class="smnote">No signal = the microphone gave zeros (muted, or blocked by Windows); a quiet room never falls that low.`
     + `${m.computed_at ? ` Measured ${when(m.computed_at)}.` : ""}</p>`;
@@ -1201,6 +1210,7 @@ function wireSoundMap(m) {
     (m.pieces || []).filter((p) => p.missing && Math.abs(p.start - t) <= span)
       .forEach((p) => lines.push(`<span class="smbad">piece ${p.seq_no} never arrived</span>`));
     near(t, span).forEach((e) => lines.push(`${mmss(e.at)} ${esc(e.what)}${e.detail ? `: ${esc(e.detail)}` : ""}`));
+    if (SM.canPlay) lines.push(`<span class="smplayhint">\u25B6 click to play from ${mmss(t)}</span>`);
     tip.innerHTML = lines.join("<br>");
     tip.hidden = false;
     const box = tip.parentElement.getBoundingClientRect();
@@ -1218,7 +1228,20 @@ function wireSoundMap(m) {
     at((px - L) / (W - L - R) * n, ev.clientX, ev.clientY);
   }
   hit.addEventListener("pointermove", fromPointer);
-  hit.addEventListener("pointerdown", (ev) => { hit.setPointerCapture && hit.setPointerCapture(ev.pointerId); fromPointer(ev); });
+  // 9 Dec 2026: a click (not a drag) plays the recording from that second.
+  let downX = null;
+  hit.addEventListener("pointerdown", (ev) => {
+    downX = ev.clientX;
+    hit.setPointerCapture && hit.setPointerCapture(ev.pointerId); fromPointer(ev);
+  });
+  hit.addEventListener("pointerup", (ev) => {
+    const moved = downX == null ? 99 : Math.abs(ev.clientX - downX);
+    downX = null;
+    if (moved > 6 || !SM.canPlay) return;
+    const r = svg.getBoundingClientRect();
+    const px = (ev.clientX - r.left) * (W / r.width);
+    smPlayFrom(Math.max(0, Math.min(n - 1, Math.floor((px - L) / (W - L - R) * n))));
+  });
   hit.addEventListener("pointerleave", () => { tip.hidden = true; hov.setAttribute("width", 0); });
   // The chips: hover or focus lights their stretches; a click keeps them lit.
   let pinned = "";
@@ -1251,10 +1274,18 @@ let SOUND_LIVE = null;
 async function openSoundMap(id) {
   const dlg = $("soundDialog");
   clearTimeout(SOUND_LIVE);
+  SM.id = id; SM.m = null; SM.row = REC_LIST.find((x) => x.session_id === id) || null;
+  SM.canPlay = !!SM.row && mayListen(SM.row);
+  SM.msg = null;
+  smTransport();
   $("soundWhere").textContent = "";
   $("soundBody").innerHTML = `<p class="smnote">Loading the sound map…</p>`;
   if (!dlg.open) {
-    if (typeof dlg.showModal === "function") dlg.showModal(); else dlg.setAttribute("open", "");
+    // 9 Dec 2026: not modal - the player and the page stay usable behind it,
+    // and the window is dragged by its top bar to wherever it is out of the way.
+    if (typeof dlg.show === "function") dlg.show(); else dlg.setAttribute("open", "");
+    smPlace(SM.pos ? SM.pos.left : (window.innerWidth - dlg.offsetWidth) / 2,
+            SM.pos ? SM.pos.top : 24);
   }
   const draw = async (first) => {
     try {
@@ -1263,9 +1294,11 @@ async function openSoundMap(id) {
       const logOpen = !first && document.querySelector("details.smlog[open]");
       $("soundWhere").textContent = [m.hospital_id, m.pc, m.doctor_id,
         m.patient_id ? `patient ${m.patient_id}` : "", when(m.opened_at)].filter(Boolean).join(" · ");
+      SM.m = m;
       $("soundBody").innerHTML = soundMapHtml(m);
       if (logOpen) document.querySelector("details.smlog").open = true;
       wireSoundMap(m);
+      smHead();
       if (!m.closed) SOUND_LIVE = setTimeout(() => draw(false), 15000);
     } catch (e) {
       if (first) $("soundBody").innerHTML = empty("Could not open the sound map", e.message || String(e));
@@ -1284,10 +1317,150 @@ document.addEventListener("keydown", (e) => {
   if (a && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openSoundMap(a.dataset.soundmap); }
 });
 $("soundDialog").addEventListener("close", () => clearTimeout(SOUND_LIVE));
-$("soundClose").addEventListener("click", () => {
+function closeSoundMap() {
   const d = $("soundDialog");
-  if (d.close) d.close(); else d.removeAttribute("open");
+  if (!d.open) return;
+  if (d.close) d.close(); else { d.removeAttribute("open"); clearTimeout(SOUND_LIVE); }
+}
+$("soundClose").addEventListener("click", closeSoundMap);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && $("soundDialog").open) closeSoundMap();
 });
+
+/* ============================================================
+   9 Dec 2026 (the owner): the sound graph plays. A click on the graph starts
+   the recording at that second in the page's player (researchers of that
+   hospital and admins - mayListen, and the server asks again). The window
+   does not block the page and is dragged by its top bar, so the player is
+   never under it. A data collector sees the graph and nothing plays.
+   ============================================================ */
+const SM = { id: null, m: null, row: null, canPlay: false, msg: null, pos: null };
+
+/* Where second t of the recording is: which patient file, and how far into it. */
+function smPartAt(r, t) {
+  const files = (r.files || []).filter((f) => f.start_seconds != null);
+  if (!files.length) return { part: null, offset: t };
+  let f = files.find((x) => t >= Number(x.start_seconds) && (x.end_seconds == null || t < Number(x.end_seconds)));
+  if (!f) {
+    f = files.reduce((best, x) => (Math.abs(Number(x.start_seconds) - t)
+      < Math.abs(Number(best.start_seconds) - t) ? x : best));
+  }
+  return { part: (r.files || []).length > 1 ? f.part_no : null,
+           offset: Math.max(0, t - Number(f.start_seconds)) };
+}
+
+/* Where the file now in the player begins, on the recording's clock. */
+function smPartStart(r, part) {
+  const files = r.files || [];
+  const f = part != null ? files.find((x) => x.part_no === part) : files[0];
+  return f && f.start_seconds != null ? Number(f.start_seconds) : 0;
+}
+
+function smWhyNot(r) {
+  if (!PORTAL) return "Sign in with Google to play recordings.";
+  if (PORTAL.role === "collector") return "View only: playing and downloading recordings are for researchers and admins.";
+  if (PORTAL.role === "cmed") return "View only.";
+  if (!r) return "Open this recording from the Recordings list to play it.";
+  if (r.confirmation !== "confirmed") return "Not playable: only recordings CMED confirmed are kept.";
+  if (!r.copied) return "Not playable yet: its cloud copy is made within minutes of archiving.";
+  if (PORTAL.role === "researcher") return "Not your hospital: you play the hospitals assigned to you (People page).";
+  return "Not playable.";
+}
+
+function smMine() {
+  const audio = $("plAudio");
+  return !!SM.row && PLAYER.sid === SM.id && !!audio.getAttribute("src");
+}
+
+function smTransport() {
+  const btn = $("smPlayBtn");
+  btn.hidden = !SM.canPlay;
+  $("smPlayAt").hidden = !SM.canPlay;
+  $("smPlay").classList.toggle("off", !SM.canPlay);
+  const msg = $("smPlayMsg");
+  if (!SM.canPlay) { msg.textContent = smWhyNot(SM.row); msg.className = "smplay-msg"; return; }
+  const audio = $("plAudio");
+  const mine = smMine();
+  const on = mine && !audio.paused && !audio.ended;
+  btn.querySelector(".ico").className = `ico ${on ? "ico-pause" : "ico-play"}`;
+  btn.setAttribute("aria-label", on ? "Pause" : "Play");
+  $("smPlayAt").textContent = mmss(mine ? smPartStart(SM.row, PLAYER.part) + audio.currentTime : 0);
+  if (SM.msg) { msg.textContent = SM.msg.text; msg.className = `smplay-msg${SM.msg.bad ? " bad" : ""}`; return; }
+  msg.className = "smplay-msg";
+  msg.textContent = on ? "Playing. Click the graph to jump; drag the top bar to move this window."
+    : "Click any point on the graph to play from that second.";
+}
+
+/* The playhead: where the player is, on this graph. */
+function smHead() {
+  smTransport();
+  const head = $("smHead");
+  if (!head) return;
+  const n = SM.m ? (SM.m.levels || []).length : 0;
+  if (!n || !smMine() || !$("soundDialog").open) { head.classList.remove("on"); return; }
+  const t = smPartStart(SM.row, PLAYER.part) + $("plAudio").currentTime;
+  const x = 52 + (Math.max(0, Math.min(n, t)) / n) * (900 - 52 - 14);
+  head.setAttribute("x1", x.toFixed(1)); head.setAttribute("x2", x.toFixed(1));
+  head.classList.add("on");
+}
+
+async function smPlayFrom(t) {
+  const r = SM.row;
+  if (!r || !mayListen(r)) return;
+  const { part, offset } = smPartAt(r, t);
+  const audio = $("plAudio");
+  SM.msg = null;
+  if (PLAYER.sid === r.session_id && PLAYER.part === part && audio.getAttribute("src")) {
+    audio.currentTime = offset;
+    audio.play().catch(() => {});
+    smHead();
+    return;
+  }
+  SM.msg = { text: `Loading, to play from ${mmss(t)}…` };
+  smTransport();
+  PLAYER.seekTo = offset;
+  await listenTo(r, part);
+  SM.msg = $("plSub").classList.contains("bad") ? { text: $("plSub").textContent, bad: true } : null;
+  smHead();
+}
+
+$("smPlayBtn").addEventListener("click", () => {
+  const audio = $("plAudio");
+  if (smMine()) { if (audio.paused) audio.play().catch(() => {}); else audio.pause(); return; }
+  smPlayFrom(0);
+});
+for (const ev of ["timeupdate", "play", "pause", "seeked", "ended", "emptied"]) {
+  $("plAudio").addEventListener(ev, smHead);
+}
+
+/* Drag the window by its top bar; it keeps at least a corner on screen. */
+function smPlace(left, top) {
+  const dlg = $("soundDialog");
+  const w = dlg.offsetWidth || 600;
+  left = Math.max(Math.min(8, window.innerWidth - w), Math.min(window.innerWidth - 140, left));
+  left = Math.max(120 - w, left);
+  top = Math.max(0, Math.min(window.innerHeight - 56, top));
+  dlg.style.left = `${Math.round(left)}px`;
+  dlg.style.top = `${Math.round(top)}px`;
+  SM.pos = { left, top };
+}
+(function dragSoundWindow() {
+  const dlg = $("soundDialog"), head = $("soundHead");
+  let drag = null;
+  head.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest("button, a, input, select")) return;
+    const r = dlg.getBoundingClientRect();
+    drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+    head.setPointerCapture && head.setPointerCapture(e.pointerId);
+    dlg.classList.add("dragging");
+    e.preventDefault();
+  });
+  head.addEventListener("pointermove", (e) => { if (drag) smPlace(e.clientX - drag.dx, e.clientY - drag.dy); });
+  const end = () => { drag = null; dlg.classList.remove("dragging"); };
+  head.addEventListener("pointerup", end);
+  head.addEventListener("pointercancel", end);
+  window.addEventListener("resize", () => { if (dlg.open && SM.pos) smPlace(SM.pos.left, SM.pos.top); });
+})();
 
 function micTag(m) {
   if (!m || m.kind === "unknown") return `<span class="hint">not reported</span>`;
@@ -1807,6 +1980,11 @@ async function whoAmI() {
     if (me.role === "researcher" || me.role === "admin") {
       $("navWatch").hidden = false;
       loadWatch(true);
+      // 9 Dec 2026: Dibya's consultation audit system, under People.
+      if (me.audit_url && /^https:\/\//.test(me.audit_url)) {
+        $("navAudit").href = me.audit_url;
+        $("navAudit").hidden = false;
+      }
     }
     if (me.role === "researcher") {
       // 30 Nov 2026: a researcher adds the data collectors of their own hospitals.
@@ -3718,6 +3896,8 @@ function playerSay(words, bad) {
 
 async function listenTo(r, part) {
   const audio = $("plAudio");
+  const seekTo = PLAYER.seekTo;          // 9 Dec 2026: set by a click on the sound graph
+  PLAYER.seekTo = null;
   const files = r.files || [];
   part = part || (files.length > 1 ? files[0].part_no : null);
   PLAYER.sid = r.session_id; PLAYER.part = part; PLAYER.row = r;
@@ -3752,6 +3932,11 @@ async function listenTo(r, part) {
   }
   if (PLAYER.sid !== r.session_id || PLAYER.part !== part) return;
   audio.src = listenUrl(r.session_id, part);
+  if (seekTo) {
+    audio.addEventListener("loadedmetadata", () => {
+      audio.currentTime = isFinite(audio.duration) ? Math.min(seekTo, Math.max(0, audio.duration - 0.5)) : seekTo;
+    }, { once: true });
+  }
   audio.playbackRate = Number($("plSpeed").value) || 1;
   playerSay(`${r.date || ""}${timeOf(r.local_start) ? " " + timeOf(r.local_start) : ""}`
     + `${r.visit_id ? " · visit " + r.visit_id : ""}`);
