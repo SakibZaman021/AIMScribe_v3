@@ -22,10 +22,12 @@ import insights                                                      # noqa: E40
 
 
 def _row(hospital="H1", *, seconds=600, pieces=2, silent=0, mic=True, not_jabra=False,
-         confirmation="confirmed", stopped=False, hour=10, day=date(2026, 12, 1)):
+         confirmation="confirmed", stopped=False, hour=10, day=date(2026, 12, 1),
+         worst=None, cut=None):
     return {"hospital_id": hospital, "session_date": day, "hour": hour, "seconds": seconds,
             "confirmation": confirmation, "stopped_early": stopped, "mic_known": mic,
-            "not_jabra": not_jabra, "pieces": pieces, "silent": silent}
+            "not_jabra": not_jabra, "pieces": pieces, "silent": silent, "worst": worst,
+            "cut_after_sound": bool(silent) and silent < pieces if cut is None else cut}
 
 
 def test_each_recording_is_one_slice_silence_first():
@@ -35,6 +37,21 @@ def test_each_recording_is_one_slice_silence_first():
     assert insights.kind_of(_row(not_jabra=True)) == "pc_mic"
     assert insights.kind_of(_row(mic=False)) == "unknown"
     assert insights.kind_of(_row()) == "jabra"
+
+
+def test_partial_is_the_sound_maps_ten_second_rule():
+    """9 Dec 2026: the same rule as the sound map and the Usable audio panel."""
+    for worst in ("cut", "to_end"):
+        assert insights.kind_of(_row(worst=worst)) == "partial"
+    # drops under 10 s, and a silent start, are not partial - even when a piece was silent
+    for worst in ("none", "drop", "short"):
+        assert insights.kind_of(_row(worst=worst, silent=1)) == "jabra"
+    assert insights.kind_of(_row(worst="no_sound")) == "no_sound"
+    # no map yet: a silent first piece is a silent start, not partial
+    assert insights.kind_of(_row(silent=1, cut=False)) == "jabra"
+    assert insights.kind_of(_row(silent=1, cut=True)) == "partial"
+    # the map unreadable: the pieces stand in
+    assert insights.kind_of(_row(worst="unavailable", silent=2)) == "no_sound"
 
 
 def test_the_numbers_behind_the_donut_radar_and_medians():
@@ -121,17 +138,26 @@ async def test_the_insights_query_on_postgres(dbs, monkeypatch):
         await _recording(conn, device, clinic=clinic, doctor=f"D{tag}", patient=f"P1{tag}",
                          rms=[0.0, 0.0])                                  # no sound
         await _recording(conn, device, clinic=clinic, doctor=f"D{tag}", patient=f"P2{tag}",
-                         rms=[0.0, 812.5])                                # partial
+                         rms=[812.5, 0.0])                                # partial
+        await _recording(conn, device, clinic=clinic, doctor=f"D{tag}", patient=f"P4{tag}",
+                         rms=[0.0, 812.5])                     # a silent start: not partial
         await _recording(conn, device, clinic=clinic, doctor=f"D{tag}", patient=f"P3{tag}",
                          rms=[640.0, 812.5])                              # sound, mic unknown
+        # the sound map found a 25 s cut inside pieces that each average above the line
+        cut = await _recording(conn, device, clinic=clinic, doctor=f"D{tag}", patient=f"P5{tag}",
+                               rms=[640.0, 812.5])
+        await conn.execute("""
+            INSERT INTO sound_maps (session_id, track, seconds, worst, lost_seconds, source)
+            VALUES ($1, $2, 60, 'cut', 25, 'archive')
+        """, cut, bytes([70]) * 20 + bytes([255]) * 25 + bytes([70]) * 15)
     _server(dbs)
     try:
         x = await insights.insights(from_date=None, to_date=None, hospital_id=clinic, _=None,
                                     scope=None)
     finally:
         _unserve()
-    assert x["totals"]["kinds"] == {"jabra": 0, "pc_mic": 0, "partial": 1, "no_sound": 1,
-                                    "unknown": 1}
+    assert x["totals"]["kinds"] == {"jabra": 0, "pc_mic": 0, "partial": 2, "no_sound": 1,
+                                    "unknown": 2}
     (h,) = x["hospitals"]
-    assert h["hospital_id"] == clinic and h["recordings"] == 3
-    assert h["measures"]["sound"] == pytest.approx(33.3)
+    assert h["hospital_id"] == clinic and h["recordings"] == 5
+    assert h["measures"]["sound"] == pytest.approx(40.0)

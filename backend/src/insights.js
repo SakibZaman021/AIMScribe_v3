@@ -27,8 +27,8 @@
       what: "Sound all the way through, but part or all of it on the laptop's own microphone.",
       todo: "Check the Jabra is plugged in and is the PC's microphone before the clinic opens." },
     { k: "partial", name: "Partial sound",
-      what: "Sound in some parts, and one or more whole parts (about 30 s each) completely silent: "
-        + "usually the Jabra's mute button, or a cable pulled during the visit.",
+      what: "The sound began, then went for 10 seconds or more (the same rule as the sound map): "
+        + "usually the Jabra's mute button, Windows taking the microphone, or a cable pulled during the visit.",
       todo: "Ask the doctor not to press mute, and check the cable is firm." },
     { k: "no_sound", name: "No sound",
       what: "Every part is completely silent: the microphone is muted, blocked or switched off.",
@@ -38,7 +38,7 @@
   const AXES = [
     ["patients_recorded", "Patients recorded", "CMED patients that a recording was made for"],
     ["confirmed", "Confirmed by CMED", "recordings CMED confirmed, of those decided"],
-    ["sound", "Full sound", "recordings with no silent part"],
+    ["sound", "Full sound", "recordings with no silent stretch of 10 s or more"],
     ["jabra", "On the Jabra", "recordings made only on the Jabra"],
     ["ended_normally", "Ended normally", "next patient or consultation finished"],
   ];
@@ -129,7 +129,7 @@
               <div data-x="lengths"></div>
             </div>
             <div class="bcard"><h4>Full sound by day</h4>
-              <p class="bnote">Share of each day's recordings with no silent part. Dashed line: ${LOW}%.</p>
+              <p class="bnote">Share of each day's recordings with no silent stretch of 10 s or more. Dashed line: ${LOW}%.</p>
               <div data-x="trend"></div></div>
           </div>
           <div class="bcard"><h4>Busiest hours</h4>
@@ -197,7 +197,7 @@
         k("Recordings", num(t.recordings || 0), `${t.hours == null ? 0 : t.hours} hours`, "info"),
         k("Median recording", mins(t.minutes && t.minutes.median),
           t.minutes && t.minutes.p25 != null ? `middle half ${t.minutes.p25}–${t.minutes.p75} min` : "no recordings", "info"),
-        k("Full sound", pct(t.full_sound), "no silent part", tone(t.full_sound)),
+        k("Full sound", pct(t.full_sound), "no 10 s silent stretch", tone(t.full_sound)),
         k("Confirmed by CMED", pct(t.confirmed), "of those decided", tone(t.confirmed)),
         k("CMED patients recorded", pct(t.patients_recorded), "patients CMED sent", tone(t.patients_recorded)),
       ].join("");
