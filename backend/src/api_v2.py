@@ -1226,8 +1226,6 @@ async def commit_segment(body: CommitRequest, device=Depends(require_device)):
         quarantined = (current.get("status") == "quarantined"
                        or bool(current.get("quarantine_reason")))
 
-    if outcome == "stored":
-        await _queue_transcription(session_id, body, session)
     if quarantined:
         # Held for review: the PC keeps its copy, so no receipt.
         return {"status": "quarantined", "reason": "this recording is held for review"}
@@ -1470,28 +1468,6 @@ def _read_object(object_key: str) -> bytes:
     finally:
         response.close()
         response.release_conn()
-
-
-async def _queue_transcription(session_id: str, body: CommitRequest,
-                               session: Dict[str, Any]) -> None:
-    """Hand the segment to the existing v1 pipeline unchanged."""
-    if ctx.redis is None:
-        return
-    try:
-        from message_queue.redis_async import push_transcription_job_async
-        await push_transcription_job_async(
-            ctx.redis,
-            session_id=session_id,
-            clip_number=body.seq_no,
-            object_key=body.object_key,
-            patient_id=session["patient_id"],
-            is_final=body.is_final,
-        )
-    except Exception as exc:
-        # Transcription is valuable but not the record of truth. Losing a job must
-        # not fail the commit that made the audio durable.
-        logger.error("Could not queue transcription for %s seq %s: %s",
-                     session_id, body.seq_no, exc)
 
 
 # The recorder pauses by itself while the Stop form is open (older recorders)

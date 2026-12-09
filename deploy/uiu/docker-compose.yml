@@ -385,60 +385,6 @@ services:
     networks: [internal, egress]
 
   # ------------------------------------------------------------
-  # Transcription and NER
-  # ------------------------------------------------------------
-  worker:
-    build:
-      context: ../../backend
-      dockerfile: docker/Dockerfile.worker
-    image: aimscribe/worker:3.5.0
-    container_name: aims-worker
-    mem_limit: ${AIMS_TRANSCRIBE_MEMORY:-1g}
-    <<: *hardening
-    # No env_file: Azure, the pieces it reads, the database. No signing key,
-    # no admin or worker key, nothing from the copy store.
-    environment:
-      POSTGRES_HOST: pgbouncer
-      POSTGRES_PORT: 6432
-      POSTGRES_DB: aims_recordings
-      POSTGRES_USER: aims_api
-      POSTGRES_PASSWORD: ${AIMS_API_DB_PASSWORD}
-      POSTGRES_SSLMODE: disable
-      AIMS_DB_POOLER: transaction
-      REDIS_HOST: redis
-      REDIS_PORT: 6379
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
-      PROMPTS_DIR: /app/src/prompts
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      TZ: ${TZ:-Asia/Dhaka}
-      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-10}
-      AZURE_TRANSCRIBE_ENDPOINT: ${AZURE_TRANSCRIBE_ENDPOINT:-}
-      AZURE_TRANSCRIBE_API_KEY: ${AZURE_TRANSCRIBE_API_KEY:-}
-      AZURE_TRANSCRIBE_DEPLOYMENT: ${AZURE_TRANSCRIBE_DEPLOYMENT:-gpt-4o-transcribe-diarize}
-      AZURE_TRANSCRIBE_API_VERSION: ${AZURE_TRANSCRIBE_API_VERSION:-2025-03-01-preview}
-      AZURE_NER_ENDPOINT: ${AZURE_NER_ENDPOINT:-}
-      AZURE_NER_API_KEY: ${AZURE_NER_API_KEY:-}
-      AZURE_NER_DEPLOYMENT: ${AZURE_NER_DEPLOYMENT:-gpt-5.2-chat}
-      AZURE_API_VERSION: ${AZURE_API_VERSION:-2025-01-01-preview}
-      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-}
-      MINIO_EXTERNAL_ENDPOINT: ${MINIO_EXTERNAL_ENDPOINT:-}
-      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-}
-      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-}
-      MINIO_BUCKET: ${MINIO_BUCKET:-aimscribe-audio}
-      MINIO_SECURE: ${MINIO_SECURE:-true}
-      MINIO_REGION: ${MINIO_REGION:-auto}
-      AIMSCRIBE_WEBHOOK_SECRET: ${AIMSCRIBE_WEBHOOK_SECRET:-}
-      AIMS_CMED_WEBHOOK_ENABLED: ${AIMS_CMED_WEBHOOK_ENABLED:-false}
-    depends_on:
-      api:
-        condition: service_healthy
-    read_only: true
-    tmpfs:
-      - /tmp:size=2g
-    # egress: Azure and the segment store.
-    networks: [internal, egress]
-
-  # ------------------------------------------------------------
   # The archive worker: pulls pieces, merges, copies to cold storage
   # ------------------------------------------------------------
   archive-worker:

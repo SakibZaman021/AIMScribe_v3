@@ -66,13 +66,13 @@ def test_the_database_and_redis_are_on_the_internal_network_only():
         assert _networks(name) == ["internal"], name
 
 
-def test_the_services_that_reach_r2_or_azure_have_a_way_out_and_no_way_in():
+def test_the_services_that_reach_r2_have_a_way_out_and_no_way_in():
     """
     An internal network has no route out, so with `internal` alone the API could
     not reach the segment bucket and the archive worker could not fetch a piece
     or upload a copy. They get `egress` - and publish nothing on it.
     """
-    for name in ("api", "worker", "archive-worker"):
+    for name in ("api", "archive-worker"):
         assert _networks(name) == ["egress", "internal"], name
         assert not SERVICES[name].get("ports"), name
     assert COMPOSE["networks"]["egress"].get("internal") is not True
@@ -254,12 +254,11 @@ def test_the_api_gets_none_of_the_secrets_it_does_not_use():
         assert secret not in api, secret
 
 
-def test_the_transcription_worker_gets_no_signing_or_admin_key():
-    worker = str(SERVICES["worker"]["environment"])
-    for secret in ("AIMS_GRANT_PRIVATE_KEY", "AIMS_RECEIPT_PRIVATE_KEY", "AIMS_ADMIN_KEY",
-                   "AIMS_WORKER_KEY", "AIMS_COPY_KEY", "AIMS_COPY_SECRET_KEY",
-                   "AIMS_BACKUP_KEY", "POSTGRES_SUPERUSER_PASSWORD"):
-        assert secret not in worker, secret
+def test_no_azure_transcription_worker_runs():
+    """9 Dec 2026: transcripts come from the lab pipeline; nothing sends audio to Azure."""
+    assert "worker" not in SERVICES
+    assert not any("AZURE" in str(service.get("environment") or {})
+                   for service in SERVICES.values())
 
 
 def test_upload_links_are_never_signed_for_localhost():
@@ -295,7 +294,6 @@ def test_the_api_reaches_each_database_as_a_different_role():
     # Not aims_recordings: that role owns the tables and could switch off the
     # audit log's triggers. aims_api reads and writes rows only (018).
     assert api["POSTGRES_USER"] == "aims_api"
-    assert SERVICES["worker"]["environment"]["POSTGRES_USER"] == "aims_api"
     assert "aims_clinical_writer" in api["AIMS_CLINICAL_DATABASE_URL"]
     assert "aims_clinical" in api["AIMS_CLINICAL_DATABASE_URL"].rsplit("/", 1)[-1]
 
@@ -311,10 +309,9 @@ def test_the_pooler_trap_is_handled_everywhere_it_applies():
     Transaction pooling plus a driver-side statement cache fails only under
     load, so every service that goes through PgBouncer must say so.
     """
-    for name in ("api", "worker"):
-        environment = SERVICES[name]["environment"]
-        assert environment["POSTGRES_HOST"] == "pgbouncer"
-        assert environment["AIMS_DB_POOLER"] == "transaction"
+    environment = SERVICES["api"]["environment"]
+    assert environment["POSTGRES_HOST"] == "pgbouncer"
+    assert environment["AIMS_DB_POOLER"] == "transaction"
     ini = (HERE / "pgbouncer" / "pgbouncer.ini").read_text(encoding="utf-8")
     assert "pool_mode = POOL_MODE_PLACEHOLDER" in ini
 
