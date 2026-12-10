@@ -526,6 +526,8 @@ async def _sound_back(conn, first: Dict[str, Any]) -> Optional[datetime]:
     For a card raised by the recorder's "no sound" alert (silent_session):
     when a piece of the same recording, captured after the alert, had sound
     (the recorder's line, RMS 4). None otherwise.
+    11 Dec 2026: any signal at all - a piece that is not zeros. A quiet room's
+    hiss means the microphone is back (sound_map.py, method 2).
     """
     key = first.get("event_key") or ""
     if not key.startswith("alert:") or not first.get("session_id"):
@@ -541,7 +543,7 @@ async def _sound_back(conn, first: Dict[str, Any]) -> Optional[datetime]:
     since = first.get("happened_at") or alert["raised_at"]
     return await conn.fetchval("""
         SELECT captured_start_at FROM segments
-         WHERE session_id = $1 AND rms_mean >= 4 AND captured_start_at > $2
+         WHERE session_id = $1 AND rms_mean >= 0.05 AND captured_start_at > $2
          ORDER BY seq_no LIMIT 1
     """, first["session_id"], since)
 

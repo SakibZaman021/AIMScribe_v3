@@ -37,6 +37,15 @@ def test_each_recording_is_one_slice_silence_first():
     assert insights.kind_of(_row()) == "jabra"
 
 
+def test_a_piece_of_hiss_after_sound_is_not_partial():
+    # 11 Dec 2026: only a piece of zeros is lost part-way; a piece under RMS 4 that
+    # is not zeros is a quiet room. Every piece under RMS 4 is still no sound.
+    quiet = {**_row(silent=1), "zeros": 0}
+    muted = {**_row(silent=1), "zeros": 1}
+    assert insights.kind_of(quiet) == "jabra" and insights.kind_of(muted) == "partial"
+    assert insights.kind_of({**_row(silent=2), "zeros": 0}) == "no_sound"
+
+
 def test_the_numbers_behind_the_donut_radar_and_medians():
     rows = [_row(seconds=300), _row(seconds=600, not_jabra=True), _row(seconds=900, silent=2),
             _row(seconds=1200, silent=1, stopped=True, confirmation="unconfirmed", hour=11),

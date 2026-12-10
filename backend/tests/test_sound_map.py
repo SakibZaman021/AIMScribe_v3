@@ -107,9 +107,37 @@ def test_pieces_alone_show_only_whole_silent_pieces():
     t = sound_map.piece_track(pieces)
     assert len(t) == 60 + 60 + 30 + 45
     s = sound_map.summarise(t)
-    assert s["worst"] == "cut" and s["lost_seconds"] == 90
+    # 11 Dec 2026: the piece of zeros is lost; the piece of hiss (3.9) is quiet.
+    assert s["worst"] == "cut" and s["lost_seconds"] == 60
     assert sound_map.level_byte(32767) == 100 and sound_map.level_byte(4.0) < 100
     assert sound_map.level_byte(None) == N
+    assert sound_map.level_byte(0.0) == N and sound_map.level_byte(0.04) == N
+    assert sound_map.level_byte(0.6) != N and sound_map.faint(sound_map.level_byte(3.9))
+
+
+def hiss_track(*spans) -> bytes:
+    """As track(), with h = a second of hiss at -94 dBFS (byte 6)."""
+    out = bytearray()
+    for kind, seconds in spans:
+        out.extend(bytes([{"s": 60, "z": N, "h": 6}[kind]]) * seconds)
+    return bytes(out)
+
+
+def test_hiss_after_the_sound_began_is_a_quiet_room_not_a_cut():
+    # The Karail GP-Female pattern of 10 Dec: talk, a long quiet pause, talk, quiet to the end.
+    s = sound_map.summarise(hiss_track(("s", 60), ("h", 40), ("s", 60), ("h", 90)))
+    assert s["worst"] == "none" and s["lost_seconds"] == 0 and s["runs"] == []
+    # Zeros inside are still a cut, and zeros to the end are still lost to the end.
+    s = sound_map.summarise(hiss_track(("s", 60), ("h", 40), ("z", 15), ("s", 60), ("z", 30)))
+    assert [r["kind"] for r in s["runs"]] == ["cut", "to_end"] and s["lost_seconds"] == 45
+
+
+def test_a_whole_recording_of_hiss_or_zeros_still_has_no_sound():
+    assert sound_map.summarise(hiss_track(("h", 300)))["worst"] == "no_sound"
+    assert sound_map.summarise(hiss_track(("h", 150), ("z", 140), ("s", 5)))["worst"] == "no_sound"
+    assert sound_map.no_sound(hiss_track(("h", 290), ("s", 10)))
+    assert not sound_map.no_sound(hiss_track(("h", 250), ("s", 50)))
+    assert not sound_map.no_sound(b"")
 
 
 def test_the_summary_line_is_one_line_naming_the_worst_pc():
@@ -179,6 +207,8 @@ def _wav(path: Path, spans, rate=16000, channels=1, seed=1):
             parts.append(np.zeros(n))
         elif kind == "q":
             parts.append(rng.normal(0, 30, n))          # a quiet room, about -60 dBFS
+        elif kind == "h":
+            parts.append(rng.integers(-1, 2, n).astype(float))   # hiss, +/-1 step
         else:
             parts.append(rng.normal(0, 3000, n))        # speech-loud, about -21 dBFS
     x = np.clip(np.concatenate(parts), -32768, 32767).astype("<i2")
@@ -202,6 +232,18 @@ def test_the_worker_measures_a_muted_stretch_and_a_quiet_room_apart(tmp_path):
     assert 70 <= t[0] <= 85 and 30 <= t[25] <= 45  # -21 dBFS, about -60 dBFS
     s = sound_map.summarise(t)
     assert s["worst"] == "cut" and s["lost_seconds"] == 12 and s["first_lost_at"] == 30
+
+
+def test_hiss_is_measured_as_a_level_and_only_zeros_as_no_signal(tmp_path):
+    # 11 Dec 2026: what the Jabra's noise suppression makes of a silent room.
+    p = _wav(tmp_path / "h.wav", [("s", 20), ("h", 15), ("z", 12), ("s", 8)], rate=44100)
+    t = measure.track_of([p])
+    assert len(t) == 55
+    assert all(b != N and sound_map.faint(b) for b in t[21:35])
+    assert all(b == N for b in t[35:47])
+    s = sound_map.summarise(t)
+    assert s["worst"] == "cut" and s["lost_seconds"] == 12 and s["first_lost_at"] == 35
+    assert measure.METHOD == sound_map.METHOD == 2
 
 
 def test_pieces_are_measured_as_one_recording(tmp_path):
@@ -366,7 +408,8 @@ async def test_the_worker_endpoints_list_closed_recordings_once_and_store_the_tr
 
         t = track(("s", 30), ("z", 30), ("s", 30))
         out = await sound_map.store(sound_map.TrackIn(
-            session_id=sid, source="pieces", track_b64=base64.b64encode(t).decode()))
+            session_id=sid, source="pieces", method=sound_map.METHOD,
+            track_b64=base64.b64encode(t).decode()))
         assert out == {"status": "stored", "worst": "cut", "lost_seconds": 30}
         assert not [s for s in (await sound_map.pending(limit=50))["sessions"]
                     if s["session_id"] == sid]
@@ -389,6 +432,97 @@ async def test_the_worker_endpoints_list_closed_recordings_once_and_store_the_tr
         assert other not in await asked()
         with pytest.raises(Exception):
             await sound_map.store(sound_map.TrackIn(session_id="NOPE"))
+    finally:
+        _unserve()
+
+
+@needs_pg
+@pytest.mark.asyncio
+async def test_maps_made_under_the_old_line_are_measured_again_after_new_ones(dbs):
+    """11 Dec 2026 (059): a method-1 map with a no-signal second is asked for again,
+    after recordings with no map; one whose audio is gone keeps its track."""
+    device = await enrolled_device(dbs.repo)
+    old_ff, old_clean, new_ff, fresh = [
+        await a_session(dbs.repo, device, opened_ago=timedelta(minutes=40 - i))
+        for i in range(4)]
+    _server(dbs)
+    sound_map.api_v2.ctx.minio = SimpleNamespace(
+        get_presigned_download_url=lambda key, exp: f"https://r2/{key}")
+    try:
+        async with dbs.rec.acquire() as conn:
+            for sid in (old_ff, old_clean, new_ff, fresh):
+                await _pieces(conn, sid, [300.0, 0.6])
+                await conn.execute("UPDATE sessions SET closed_at = now() - interval '5 minutes' "
+                                   "WHERE session_id = $1", sid)
+            await sound_map.save(conn, old_ff, track(("s", 30), ("z", 30)), "pieces", method=1)
+            await sound_map.save(conn, old_clean, track(("s", 60)), "pieces", method=1)
+            await sound_map.save(conn, new_ff, track(("s", 30), ("z", 30)), "pieces")
+
+        async def asked():
+            return [x["session_id"] for x in (await sound_map.pending(limit=50))["sessions"]
+                    if x["session_id"] in (old_ff, old_clean, new_ff, fresh)]
+
+        assert await asked() == [fresh, old_ff]            # no map first, then the old line
+        # Measured again: the hiss is a quiet room now, and it is not asked for again.
+        out = await sound_map.store(sound_map.TrackIn(
+            session_id=old_ff, source="pieces", method=2,
+            track_b64=base64.b64encode(hiss_track(("s", 30), ("h", 30))).decode()))
+        assert out == {"status": "stored", "worst": "none", "lost_seconds": 0}
+        assert old_ff not in await asked()
+        # An old map whose audio cannot be read again keeps its track, once.
+        async with dbs.rec.acquire() as conn:
+            await sound_map.save(conn, old_clean, track(("s", 30), ("z", 30)), "pieces", method=1)
+        out = await sound_map.store(sound_map.TrackIn(
+            session_id=old_clean, unavailable="... and " + sound_map.COPY_TRIED))
+        assert out == {"status": "kept", "worst": "to_end", "lost_seconds": 30}
+        async with dbs.rec.acquire() as conn:
+            kept = await conn.fetchrow("SELECT track, method, unavailable FROM sound_maps "
+                                       "WHERE session_id = $1", old_clean)
+        assert bytes(kept["track"]) == track(("s", 30), ("z", 30)) and kept["method"] == 1
+        assert kept["unavailable"].startswith(sound_map.NOT_REMEASURED)
+        assert old_clean not in await asked()
+        # A worker from before 11 Dec says no method: its map is measured again later.
+        await sound_map.store(sound_map.TrackIn(
+            session_id=fresh, source="pieces",
+            track_b64=base64.b64encode(track(("s", 30), ("z", 30))).decode()))
+        assert await asked() == [fresh]
+    finally:
+        _unserve()
+
+
+@needs_pg
+@pytest.mark.asyncio
+async def test_a_no_sound_alert_for_a_quiet_pause_is_not_sent(dbs):
+    """11 Dec 2026: hiss after the sound began is a pause; zeros, or hiss from the
+    start, are still told."""
+    import collectors
+    device = await enrolled_device(dbs.repo)
+    start = datetime.now(timezone.utc) - timedelta(minutes=30)
+    pause, mute, dead, early = [
+        await a_session(dbs.repo, device, opened_ago=timedelta(minutes=31)) for _ in range(4)]
+    text = "2 consecutive segments of digital silence (mean RMS {:.1f}): the microphone gives no signal"
+    async with dbs.rec.acquire() as conn:
+        await _pieces(conn, pause, [300.0, 0.7, 0.6], start=start)
+        await _pieces(conn, mute, [300.0, 0.0, 0.0], start=start)
+        await _pieces(conn, dead, [0.6, 0.5], start=start)
+        await _pieces(conn, early, [300.0], start=start)   # the silent pieces not here yet
+        at = start + timedelta(seconds=90)
+        assert await collectors.quiet_pause(conn, pause, {"detail": text.format(0.6)}, at)
+        assert not await collectors.quiet_pause(conn, mute, {"detail": text.format(0.0)}, at)
+        assert not await collectors.quiet_pause(conn, dead, {"detail": text.format(0.5)},
+                                                start + timedelta(seconds=60))
+        # From the alert's words alone: 0.6 is hiss; "0.0" may be zeros and is sent.
+        assert await collectors.quiet_pause(conn, early, {"detail": text.format(0.6)}, at)
+        assert not await collectors.quiet_pause(conn, early, {"detail": text.format(0.0)}, at)
+        assert not await collectors.quiet_pause(conn, None, {}, at)
+        # A recording whose hiss pieces came after sound is no "Sound cut" either.
+        import dashboard
+        for sid in (pause, mute):
+            await conn.execute("UPDATE sessions SET patient_id = 'PZQ1' WHERE session_id = $1", sid)
+    _server(dbs)
+    try:
+        only = await dashboard.recordings(patient_id="PZQ1", state="sound_cut", scope=None)
+        assert {r["session_id"] for r in only["recordings"]} == {mute}
     finally:
         _unserve()
 

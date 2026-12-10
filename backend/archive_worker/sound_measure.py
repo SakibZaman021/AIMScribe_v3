@@ -1,11 +1,17 @@
 """
 The sound map's measurement (1 Dec 2026): one byte a second from WAV audio.
 
-    255      no signal: at least 90% of the second's 20 ms frames are below
-             RMS 4 (16-bit), the recorder's own digital-silence line - a
-             muted or blocked microphone delivers zeros; a live room never
-             falls that low
+    255      no signal: at least 90% of the second's 20 ms frames are digital
+             zeros - a muted or blocked microphone delivers exactly 0
     0..100   the second's level, dBFS + 100
+
+11 Dec 2026 (method 2, the owner's go-ahead on the sound-fault diagnosis of
+10 Dec): "no signal" means zeros, not "below RMS 4". The Jabra's noise
+suppression turns a silent room into hiss of +/-1 step (about -94 dBFS), under
+the old line; Karail GP-Female had 784 of 967 recordings marked "Sound cut"
+for nothing but quiet (30 recordings checked sample by sample: not one zero
+in 97 flagged stretches). That hiss is now measured as the level it is; the
+rules (backend/src/sound_map.py) call a whole recording of it "no sound".
 
 The rules that turn a track into "sound cut" or "lost to the end" live on the
 server (backend/src/sound_map.py); this only measures. Nothing is written to
@@ -20,7 +26,10 @@ from typing import Iterable, List
 import numpy as np
 
 NO_SIGNAL = 255
-DIGITAL_RMS = 4.0
+# A frame is digital silence below this RMS (16-bit): exact zeros, allowing two
+# stray +/-1 samples in a 20 ms frame. A quiet room's hiss is 0.3-1.
+ZERO_RMS = 0.05
+METHOD = 2               # sound_maps.method (059): 1 = the RMS 4 line, 2 = zeros
 FRAME_SECONDS = 0.02
 FRAMES_PER_SECOND = 50
 SILENT_SHARE = 0.9
@@ -60,7 +69,7 @@ def track_from_frames(rms: np.ndarray) -> bytes:
         seconds.append(rms[whole * FRAMES_PER_SECOND:])
     out = bytearray()
     for s in seconds:
-        if (s < DIGITAL_RMS).mean() >= SILENT_SHARE:
+        if (s < ZERO_RMS).mean() >= SILENT_SHARE:
             out.append(NO_SIGNAL)
             continue
         power = float((s.astype(np.float64) ** 2).mean())

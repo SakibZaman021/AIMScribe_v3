@@ -36,6 +36,7 @@ import io
 import json
 import logging
 import os
+import re
 import secrets
 import time
 import uuid
@@ -103,6 +104,44 @@ PROBLEMS = {
     # 038: two clips in a row of digital silence - muted, or not working.
     "silent_session": "the microphone gives no sound (muted, or not working)",
 }
+
+# 11 Dec 2026 (the sound-fault diagnosis of 10 Dec): the recorder's "no sound"
+# alert fires on two pieces under RMS 4, which a quiet room behind the Jabra's
+# noise suppression also is (hiss of +/-1 step; at least 225 such alerts in
+# 29 Nov-10 Dec, most at Karail GP-Female). A muted or blocked microphone
+# gives zeros. Hiss after the recording has already had sound is a pause in
+# the consultation and is not sent; zeros, or hiss from the very start (a
+# microphone that may hear nothing), still are. Recorders from the release
+# after 3.9.14 apply the same rule themselves.
+_ALERT_RMS = re.compile(r"mean RMS ([0-9]+(?:\.[0-9]+)?)")
+
+
+async def quiet_pause(conn, session_id: Optional[str], detail: Dict[str, Any],
+                      happened: datetime) -> bool:
+    if not session_id:
+        return False
+    found = _ALERT_RMS.search(str(detail.get("detail") or ""))
+    level = float(found.group(1)) if found else None
+    # The two silent pieces, when they are here (the alert can come first).
+    pieces = await conn.fetch("""
+        SELECT rms_mean FROM segments
+         WHERE session_id = $1 AND captured_end_at <= $2::timestamptz + interval '10 seconds'
+         ORDER BY seq_no DESC LIMIT 2
+    """, session_id, happened)
+    levels = [float(p["rms_mean"]) for p in pieces if p["rms_mean"] is not None]
+    if len(levels) == 2 and all(v < 4 for v in levels):
+        hiss = any(v >= 0.05 for v in levels)
+    else:
+        hiss = level is not None and level >= 0.1      # "0.0" may still be zeros
+    if not hiss:
+        return False
+    return bool(await conn.fetchval("""
+        SELECT 1 FROM segments
+         WHERE session_id = $1 AND rms_mean >= 4
+           AND captured_end_at <= $2::timestamptz
+         LIMIT 1
+    """, session_id, happened))
+
 
 # How a recording ends. Two ends are ordinary and need nobody: the next
 # patient came in (superseded_by_new_patient), or the consultation finished
@@ -1611,6 +1650,10 @@ class Notifier:
                 happened = datetime.fromisoformat(str(detail["occurred_at"]))
         except ValueError:
             pass
+        if kind == "silent_session" and await quiet_pause(conn, row["session_id"], detail,
+                                                          happened):
+            logger.info("Alert %s: a quiet pause, not a muted microphone; not sent", row["id"])
+            return
         pc = row["machine_name"] or "a PC"
         where = f"{row['hospital_id'] or 'unknown hospital'}, {pc}"
         late = ""

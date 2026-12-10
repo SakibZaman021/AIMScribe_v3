@@ -27,6 +27,11 @@ router = APIRouter(prefix="/api/v2/dashboard", tags=["dashboard"])
 # Below this mean level a piece is digital silence: the recorder's own line,
 # as the dashboard's "No sound" filter (dashboard.RECORDING_STATES, 1 Dec 2026).
 SILENT_RMS = 4
+# 11 Dec 2026: "partial" is a piece of zeros (muted or blocked) in a recording
+# with sound; a piece of hiss under the line above is a quiet room, not lost
+# (sound_map.py, method 2). A recording whose every piece is under the line
+# above still has no sound.
+ZERO_RMS = 0.05
 
 # How each recording sounded - one slice each, checked in this order.
 KINDS = ("jabra", "pc_mic", "partial", "no_sound", "unknown")
@@ -73,11 +78,12 @@ async def insights(from_date: Optional[str] = Query(None, alias="from"),
                    {dashboard._stopped_early("s.")} AS stopped_early,
                    cardinality(s.microphones) > 0 AS mic_known,
                    {_NOT_JABRA} AS not_jabra,
-                   p.n AS pieces, p.z AS silent
+                   p.n AS pieces, p.z AS silent, p.zz AS zeros
               FROM sessions s
               CROSS JOIN LATERAL (
                     SELECT count(*) AS n,
-                           count(*) FILTER (WHERE q.rms_mean < {SILENT_RMS}) AS z
+                           count(*) FILTER (WHERE q.rms_mean < {SILENT_RMS}) AS z,
+                           count(*) FILTER (WHERE q.rms_mean < {ZERO_RMS}) AS zz
                       FROM segments q WHERE q.session_id = s.session_id) p
              WHERE s.session_date BETWEEN $1 AND $2
                AND ($3::text[] IS NULL OR s.hospital_id = ANY($3::text[]))
@@ -104,7 +110,8 @@ def kind_of(row) -> str:
     pieces, silent = int(row["pieces"] or 0), int(row["silent"] or 0)
     if pieces and silent == pieces:
         return "no_sound"
-    if silent:
+    # A row from before 11 Dec without "zeros": the old reading.
+    if int(row.get("zeros", silent) or 0):
         return "partial"
     if not row["mic_known"]:
         return "unknown"
@@ -199,4 +206,4 @@ def build(rows, notices: Dict[str, Dict[str, Any]], start: str, end: str) -> Dic
     }
 
 
-__all__ = ["router", "build", "kind_of", "KINDS", "SILENT_RMS"]
+__all__ = ["router", "build", "kind_of", "KINDS", "SILENT_RMS", "ZERO_RMS"]

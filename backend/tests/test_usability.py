@@ -119,6 +119,19 @@ def test_grades_from_the_share_of_good_speech():
     assert usability.speech(_track(room, (-20, 10), (-40, 70)))["grade"] == "D"
     assert usability.speech(_track((None, 100), (-30, 4)))["grade"] == "E"   # no sound
     assert usability.speech(_track((-20, 20)))["grade"] == "E"               # under 30 s
+    # 11 Dec 2026: hiss at -94 dBFS for the whole recording is no sound either.
+    assert usability.speech(_track((-94, 290), (-30, 10)))["grade"] == "E"
+
+
+def test_hiss_is_a_pause_and_does_not_move_the_floor_or_the_grade():
+    # 11 Dec 2026: what was "no signal" under the old line is now hiss at -94 dBFS.
+    room, talk = (-55, 40), ((-25, 40), (-35, 15), (-45, 5))
+    before = usability.speech(_track(room, *talk, (None, 30)))
+    after = usability.speech(_track(room, *talk, (-94, 30)))
+    assert after["grade"] == before["grade"] and after["floor_dbfs"] == before["floor_dbfs"]
+    assert (after["good"], after["fair"], after["weak"]) == (
+        before["good"], before["fair"], before["weak"])
+    assert after["no_signal"] == 0 and after["quiet"] == before["quiet"] + 30
     assert usability.speech(b"") is None
 
 
