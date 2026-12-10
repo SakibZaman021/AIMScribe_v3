@@ -39,6 +39,7 @@ from typing import Any, Awaitable, Callable, Dict, Optional, Set, Tuple
 from fastapi import WebSocket
 
 from api import protocol
+from api.api4_trace import Api4Trace
 from api.protocol import ProtocolError, Trigger
 from core import crypto
 # GrantGuard lives with the other grant code now; re-exported for older imports.
@@ -118,6 +119,8 @@ class WebSocketManager:
         self._uploader = None
         self._hospital_id = ""
         self._buckets: Dict[int, _Bucket] = {}
+        # 3.9.14: every API 4 call, kept and reported (api/api4_trace.py).
+        self.api4 = Api4Trace()
 
     # ---- wiring ----
 
@@ -192,7 +195,31 @@ class WebSocketManager:
     # ---- dispatch ----
 
     async def handle_message(self, websocket: WebSocket, raw: str, *,
-                             origin: Optional[str] = None) -> Dict[str, Any]:
+                             origin: Optional[str] = None, channel: str = "websocket",
+                             is_end: bool = False) -> Dict[str, Any]:
+        """
+        One command, one reply. An API 4 - the "end" command, anything sent to
+        the HTTP end address (`is_end`), or an unknown command naming "end" -
+        is also kept with its answer (3.9.14), whatever that answer is.
+        """
+        reply = await self._answer(websocket, raw, origin=origin)
+        command = str(reply.get("command") or "")
+        if is_end or command == "end" or (
+                reply.get("code") == "UNKNOWN_COMMAND" and "end" in command):
+            try:
+                message = json.loads(raw)
+            except (TypeError, ValueError):
+                message = None
+            sent = message.get("end") if isinstance(message, dict) else None
+            data = reply.get("data") if isinstance(reply.get("data"), dict) else {}
+            self.api4.note(channel=channel, code=str(reply.get("code") or ""),
+                           origin=self._origin or None, message=reply.get("message"),
+                           sent=sent, session_id=data.get("session_id"),
+                           path=None if command in ("end", "") else f"command {command}")
+        return reply
+
+    async def _answer(self, websocket: WebSocket, raw: str, *,
+                      origin: Optional[str] = None) -> Dict[str, Any]:
         # The page this came from: the HTTP routes pass it, a socket carries it.
         if origin is None:
             headers = getattr(websocket, "headers", None)

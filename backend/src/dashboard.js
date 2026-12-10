@@ -2015,6 +2015,75 @@ async function adminCall(method, path, body) {
    ============================================================ */
 const dhaka = (iso) => (iso ? new Date(iso).toLocaleString([], { timeZone: "Asia/Dhaka" }) : "never");
 
+/* 10 Dec 2026: every API 4 call each PC answered (recorder 3.9.14), and what it means. */
+const API4_ANSWERS = {
+  RECORDING_ENDED: ["good", "Ended the recording"],
+  VISIT_ALREADY_ENDED: ["warn", "Late: already ended"],
+  VISIT_MISMATCH: ["warn", "Another visit"],
+  NO_ACTIVE_SESSION: ["warn", "Nothing recording"],
+  RECORDING_CONTINUES: ["quiet", "Logged only (2-min clinic)"],
+  AGENT_NOT_READY: ["warn", "Recorder not ready"],
+  MISSING_FIELD: ["bad", "Field missing or wrong"],
+  INVALID_IDENTIFIER: ["bad", "Identifier not allowed"],
+  MALFORMED_MESSAGE: ["bad", "Message not readable"],
+  ORIGIN_NOT_ALLOWED: ["bad", "Page not trusted"],
+  PREFLIGHT_REFUSED: ["bad", "Browser check refused"],
+  UNKNOWN_ADDRESS: ["bad", "Wrong address"],
+  UNKNOWN_COMMAND: ["bad", "Wrong command"],
+  FORBIDDEN_HOST: ["bad", "Wrong host"],
+  OTHER_WINDOWS_SESSION: ["bad", "Other Windows user"],
+};
+const api4Answer = (code, tip) => {
+  const [tone, words] = API4_ANSWERS[code] || ["warn", code || "unknown"];
+  return tag(tone, words, tip || code);
+};
+
+async function loadApi4Calls() {
+  let data;
+  try { data = await adminCall("GET", "/api/v2/admin/api4-calls?days=7"); }
+  catch (err) {
+    $("api4Calls").innerHTML = empty("API 4 calls could not be loaded", err.message, true);
+    $("api4Recent").innerHTML = "";
+    return;
+  }
+  const pcs = data.pcs || [];
+  $("api4Calls").innerHTML = !pcs.length
+    ? empty("No PC yet", "PCs appear here once they join.", true)
+    : `<table><thead><tr><th>Clinic</th><th>PC</th><th>Calls</th><th>Answers</th>`
+      + `<th>Last call</th></tr></thead><tbody>`
+      + pcs.map((p) => {
+        const calls = !p.can_report
+          ? tag("quiet", "cannot report", `Recorder ${p.app_version || "unknown"}: needs 3.9.14 or later`)
+          : p.total ? `<b>${esc(String(p.total))}</b>`
+          : tag(p.end_rule === "api4" ? "warn" : "quiet", "none received");
+        const answers = Object.entries(p.codes || {}).sort((a, b) => b[1] - a[1])
+          .map(([code, n]) => `${api4Answer(code)} <span class="hint">${esc(String(n))}</span>`).join("<br>");
+        const last = p.last
+          ? `${esc(dhaka(p.last.at))}<br><span class="hint">${esc(p.last.message || "")}</span>`
+          : `<span class="hint">-</span>`;
+        return `<tr>`
+          + td("Clinic", `<code>${esc(p.hospital_id || "")}</code>`
+            + (p.end_rule === "api4" ? "" : ` ${tag("quiet", "2 min after API 3")}`))
+          + td("PC", `${esc(p.machine_name || "")}<br><span class="hint">recorder ${esc(p.app_version || "?")}</span>`)
+          + td("Calls", calls)
+          + td("Answers", answers || `<span class="hint">-</span>`)
+          + td("Last call", last)
+          + `</tr>`;
+      }).join("") + `</tbody></table>`;
+  const recent = data.recent || [];
+  $("api4Recent").innerHTML = !recent.length
+    ? empty("None yet", "No PC has reported an API 4 call in the last 7 days.", true)
+    : `<table><thead><tr><th>When</th><th>Where</th><th>Answer</th><th>Page</th><th>Detail</th></tr></thead><tbody>`
+      + recent.map((c) => `<tr>`
+        + td("When", esc(dhaka(c.at)))
+        + td("Where", `<code>${esc(c.hospital_id || "")}</code><br><span class="hint">${esc(c.machine_name || "")}</span>`)
+        + td("Answer", api4Answer(c.code))
+        + td("Page", `${esc(c.origin || "(none)")}<br><span class="hint">${esc(c.channel || "")}</span>`)
+        + td("Detail", [c.message, c.visit_id && `visit ${c.visit_id}`, c.end_time && `end_time ${c.end_time}`,
+          c.asked && `asked ${c.asked}`, c.path].filter(Boolean).map((t) => esc(t)).join("<br>"))
+        + `</tr>`).join("") + `</tbody></table>`;
+}
+
 /* 16 Nov: each clinic's CMED code, and PCs that could not join with the code they sent. */
 let CLINIC_CODES = [];
 async function loadCodes() {
@@ -2198,6 +2267,7 @@ document.addEventListener("click", (e) => {
 
 async function loadCmed() {
   await loadCodes();
+  loadApi4Calls();
   loadDeviceLog();
   try {
     const { origins: everyOrigin } = await adminCall("GET", "/api/v2/admin/trusted-origins");

@@ -36,6 +36,7 @@ from core import crypto
 from core.session_controller import SessionController, SessionError
 from core.spool import Spool
 from core.uploader import UploadManager
+from api.api4_trace import END_PATH
 from api.websocket_server import GrantGuard, WebSocketManager
 
 logger = logging.getLogger(__name__)
@@ -102,6 +103,8 @@ class Runtime:
         self.device_key = crypto.load_device_key(cfg)
         self.spool = Spool.from_config(cfg)
         self.ws = WebSocketManager(cfg, grant_guard=GrantGuard())
+        # 3.9.14: every API 4 call goes to the health log and on to the server.
+        self.ws.api4.set_sink(self._api4_call)
         self.uploader: Optional[UploadManager] = None
         self.controller: Optional[SessionController] = None
         self.identity = None
@@ -429,6 +432,24 @@ class Runtime:
         except RuntimeError:
             pass
 
+    def _api4_call(self, record: Dict[str, Any]) -> None:
+        """
+        One API 4 call (api/api4_trace.py) into the health log, sent at once
+        when the server can be reached. Kept as an alert entry of its own type,
+        "api4_call", which the server stores and shows but never raises.
+        """
+        uploader = getattr(self, "uploader", None)
+        if uploader is None or uploader.health is None:
+            return
+        uploader.health.alert({"alert_type": "api4_call",
+                               "session_id": record.get("session_id"), "detail": record})
+        if self._loop is None:
+            return
+        try:
+            self._loop.call_soon_threadsafe(self._keep, uploader.deliver_health)
+        except RuntimeError:
+            pass
+
     def _keep(self, make) -> None:
         """
         Start a task on the loop and hold it until it finishes. A task nobody
@@ -498,12 +519,18 @@ def create_app(runtime: Runtime) -> FastAPI:
     # private-network"), so Chrome never sent API 1 from a trusted CMED page and
     # nothing was recorded. It is answered only for a trusted origin: the origin
     # check above still decides who may call.
+    # 10 Dec 2026 (3.9.14): a trusted page may send any header. Up to 3.9.13
+    # only Content-Type and X-API-Key were let through, and a page that added
+    # one more (an Authorization header, a request ID) had its call stopped by
+    # the browser's check without the recorder ever seeing it. Headers grant
+    # nothing here: the origin check decides who may call, and the admin
+    # routes still need the API key's value, not just its name.
     app.add_middleware(
         LiveOriginCORS,
         allow_origins=sorted(cfg.security.allowed_origins),
         allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type", "X-API-Key"],
+        allow_headers=["*"],
         allow_private_network=True,
         max_age=600,
     )
@@ -512,13 +539,26 @@ def create_app(runtime: Runtime) -> FastAPI:
     async def guard(request: Request, call_next):
         """Host allowlist on everything; Origin allowlist whenever one is present."""
         host = request.headers.get("host")
+        origin = request.headers.get("origin")
+        path = request.url.path
+        is_end = path.rstrip("/") == END_PATH
+
+        def end_refused(code: str, message: str, asked: Optional[str] = None) -> None:
+            # 3.9.14: an API 4 stopped at the door is kept like any other.
+            runtime.ws.api4.note(channel="http", code=code, origin=origin,
+                                 message=message, path=f"{request.method} {path}",
+                                 asked=asked)
+
         if not cfg.security.host_allowed(host):
             logger.warning("Rejected request with Host %r (possible DNS rebinding)", host)
+            if is_end:
+                end_refused("FORBIDDEN_HOST", f"Host {host!r} not allowed")
             return _error_response(403, "FORBIDDEN_HOST", "Host not allowed")
 
-        origin = request.headers.get("origin")
         if origin is not None and not cfg.security.origin_allowed(origin):
             logger.warning("Rejected request from origin %r", origin)
+            if is_end:
+                end_refused("ORIGIN_NOT_ALLOWED", "This page's address is not on the list")
             knocked = getattr(runtime, "unknown_origin_knocked", None)
             if knocked is not None:
                 knocked()
@@ -527,11 +567,27 @@ def create_app(runtime: Runtime) -> FastAPI:
         from api.websocket_server import _same_windows_session
         if not _same_windows_session(request):
             logger.warning("Rejected request from another Windows user's session")
+            if is_end:
+                end_refused("OTHER_WINDOWS_SESSION", "Sent from another Windows user's session")
             return _error_response(403, "OTHER_WINDOWS_SESSION",
                                    "This recorder belongs to the user signed in on this "
                                    "screen. Sign in as that user, or switch to their session.")
 
         response = await call_next(request)
+        # 3.9.14: what used to vanish without a line. The browser's check
+        # before an API 4 (a preflight) refused - the call itself never comes -
+        # and a page calling an address this recorder does not have.
+        if origin is not None and response.status_code >= 400:
+            if is_end and request.method == "OPTIONS":
+                end_refused("PREFLIGHT_REFUSED",
+                            f"The browser's check before the call was refused "
+                            f"(HTTP {response.status_code})",
+                            asked=" ".join(filter(None, (
+                                request.headers.get("access-control-request-method"),
+                                request.headers.get("access-control-request-headers")))))
+            elif response.status_code in (404, 405) and request.method != "OPTIONS":
+                end_refused("UNKNOWN_ADDRESS",
+                            f"No such address on the recorder (HTTP {response.status_code})")
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -683,7 +739,8 @@ def create_app(runtime: Runtime) -> FastAPI:
             message = None
         if isinstance(message, dict):
             raw = json.dumps({**message, "command": "start"})
-        reply = await runtime.ws.handle_message(_HTTP_CLIENT, raw, origin=origin)
+        reply = await runtime.ws.handle_message(_HTTP_CLIENT, raw, origin=origin,
+                                                channel="http")
         return JSONResponse(status_code=int(reply.get("status") or 200), content=reply)
 
     @app.post("/api/v1/session/end")
@@ -696,6 +753,10 @@ def create_app(runtime: Runtime) -> FastAPI:
         origin = request.headers.get("origin")
         if not origin or not cfg.security.origin_allowed(origin):
             logger.warning("Rejected HTTP end from origin %r", origin)
+            if not origin:     # with an origin, the guard above has kept it already
+                runtime.ws.api4.note(channel="http", code="ORIGIN_NOT_ALLOWED",
+                                     message="No Origin header: the request names no page",
+                                     path=f"POST {END_PATH}")
             if origin:
                 return _origin_refused(request, origin)
             return _error_response(403, "ORIGIN_NOT_ALLOWED",
@@ -708,7 +769,8 @@ def create_app(runtime: Runtime) -> FastAPI:
             message = None
         if isinstance(message, dict):
             raw = json.dumps({**message, "command": "end"})
-        reply = await runtime.ws.handle_message(_HTTP_CLIENT, raw)
+        reply = await runtime.ws.handle_message(_HTTP_CLIENT, raw, origin=origin,
+                                                channel="http", is_end=True)
         return JSONResponse(status_code=int(reply.get("status") or 200), content=reply)
 
     @app.websocket("/ws")
