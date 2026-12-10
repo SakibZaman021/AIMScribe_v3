@@ -2286,6 +2286,12 @@ RECORDER_CRITICAL = frozenset({
 })
 
 
+# Kept and shown, never raised: a recorder's report of each call CMED's page
+# made to end a visit (3.9.14, 10 Dec 2026). The dashboard's CMED tab lists
+# them per PC (GET /admin/api4-calls); none is an alert to anyone.
+RECORDER_REPORTS = frozenset({"api4_call"})
+
+
 @router.post("/device/health")
 async def device_health(body: HealthLogRequest, device=Depends(require_device)):
     """
@@ -2312,6 +2318,8 @@ async def device_health(body: HealthLogRequest, device=Depends(require_device)):
         if e["kind"] != "alert" or e["seq"] not in new:
             continue
         kind = str(e["data"].get("alert_type") or "recorder_alert")[:64]
+        if kind in RECORDER_REPORTS:
+            continue
         late = (now - e["at"]).total_seconds() > 120
         detail = {"detail": e["data"].get("detail"), "from": "recorder",
                   "occurred_at": e["at"].isoformat(), "reported_late": late}
@@ -4529,6 +4537,93 @@ async def admin_clinic_codes(_: None = Depends(require_admin)):
         row["api4_last_7_days"] = int(seen["last_7_days"]) if seen else 0
         rows.append(row)
     return {"clinics": rows, "refused": out}
+
+
+# The first recorder that reports every API 4 call (api/api4_trace.py).
+API4_REPORTING_FROM = (3, 9, 14)
+
+
+def _version(text: Optional[str]) -> Tuple[int, ...]:
+    parts = []
+    for piece in str(text or "").split("."):
+        if not piece.isdigit():
+            break
+        parts.append(int(piece))
+    return tuple(parts)
+
+
+@router.get("/admin/api4-calls")
+async def admin_api4_calls(days: int = 7, _: None = Depends(require_admin)):
+    """
+    10 Dec 2026: every call CMED's page made to end a visit (API 4), as each
+    PC reported it - accepted, refused, late, stopped by the browser's check,
+    or sent to an address the recorder does not have - per PC, with the
+    clinic's end rule. A PC on a recorder older than 3.9.14 cannot report:
+    it is listed, marked so, never counted as "no calls".
+    """
+    from environment import is_beta
+    days = max(1, min(int(days), 30))
+    async with _repo()._acquire() as conn:
+        pcs = await conn.fetch("""
+            SELECT d.device_id, d.hospital_id, d.machine_name, d.app_version,
+                   d.last_heartbeat_at, coalesce(h.end_rule, 'api3') AS end_rule
+              FROM devices d JOIN hospitals h ON h.hospital_id = d.hospital_id
+             WHERE d.revoked_at IS NULL AND ($1 OR h.active)
+             ORDER BY d.hospital_id, d.machine_name
+        """, is_beta())
+        calls = await conn.fetch("""
+            SELECT device_id, occurred_at, data -> 'detail' AS detail
+              FROM device_health_log
+             WHERE kind = 'alert' AND data ->> 'alert_type' = 'api4_call'
+               AND occurred_at > now() - make_interval(days => $1)
+             ORDER BY occurred_at DESC
+        """, days)
+
+    def iso(v):
+        return v.isoformat() if hasattr(v, "isoformat") else v
+
+    def detail_of(raw) -> Dict[str, Any]:
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                return {}
+        return raw if isinstance(raw, dict) else {}
+
+    keep = ("code", "channel", "origin", "message", "path", "visit_id", "doctor_id",
+            "end_time", "session_id", "asked")
+    by_pc: Dict[Any, Dict[str, Any]] = {}
+    recent = []
+    for c in calls:
+        d = detail_of(c["detail"])
+        call = {"at": iso(c["occurred_at"])}
+        call.update({k: str(d[k])[:300] for k in keep if d.get(k) not in (None, "")})
+        seen = by_pc.setdefault(c["device_id"], {"total": 0, "codes": {}, "last": None})
+        seen["total"] += 1
+        code = call.get("code") or "UNKNOWN"
+        seen["codes"][code] = seen["codes"].get(code, 0) + 1
+        if seen["last"] is None:
+            seen["last"] = call
+        if len(recent) < 100:
+            recent.append((c["device_id"], call))
+
+    names = {}
+    rows = []
+    for p in pcs:
+        names[p["device_id"]] = (p["hospital_id"], p["machine_name"])
+        seen = by_pc.get(p["device_id"], {"total": 0, "codes": {}, "last": None})
+        rows.append({
+            "hospital_id": p["hospital_id"], "machine_name": p["machine_name"],
+            "app_version": p["app_version"], "end_rule": p["end_rule"],
+            "can_report": _version(p["app_version"]) >= API4_REPORTING_FROM,
+            "last_heartbeat_at": iso(p["last_heartbeat_at"]),
+            "total": seen["total"], "codes": seen["codes"], "last": seen["last"],
+        })
+    recent_out = []
+    for device_id, call in recent:
+        hospital, machine = names.get(device_id, (None, None))
+        recent_out.append({"hospital_id": hospital, "machine_name": machine, **call})
+    return {"days": days, "pcs": rows, "recent": recent_out}
 
 
 class EndRuleRequest(BaseModel):

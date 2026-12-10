@@ -459,6 +459,15 @@
           <span class="hint">The last 30 days: the code each PC was given by CMED, and why it
             was refused. Link the code to a clinic and the PC joins at its next patient.</span></div>
         <div class="scroll"><div id="refusedPcs"></div></div>
+        <!-- 10 Dec 2026: every API 4 call each PC saw, from recorder 3.9.14. -->
+        <div class="head wrap"><h3 id="h-api4calls">API 4 calls, per PC</h3>
+          <span class="hint">The last 7 days: every call CMED's page made to end a visit, as the
+            PC answered it - ended, late, refused, or stopped by the browser before it arrived.
+            Only PCs on recorder 3.9.14 or later can report.</span></div>
+        <div class="scroll"><div id="api4Calls"></div></div>
+        <div class="head wrap"><h3>Latest API 4 calls</h3>
+          <span class="hint">Newest first, up to 100.</span></div>
+        <div class="scroll"><div id="api4Recent"></div></div>
       </section>
       <section class="panel" aria-labelledby="h-devlog" id="deviceLogPanel" hidden>
         <div class="head wrap"><h3 id="h-devlog">Device log</h3>

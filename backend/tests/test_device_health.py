@@ -141,3 +141,65 @@ async def test_the_dashboard_turns_the_log_into_offline_periods(dbs):
             device["device_id"]]
     assert [(p["minutes"], p["consultations"], p["microphone"]) for p in periods] == [
         (5, 1, "silent at times"), (99, 3, "fine")]
+
+
+# ---------------------------------------------------------------- API 4 calls (10 Dec 2026)
+
+def api4_call(seq, code, *, minutes_ago=5, **detail):
+    at = (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat()
+    return {"seq": seq, "kind": "alert", "at": at,
+            "data": {"alert_type": "api4_call", "session_id": detail.get("session_id"),
+                     "detail": {"channel": "http", "code": code, **detail}}}
+
+
+@asyncio
+async def test_an_api4_call_is_stored_but_never_raised(server, fake_store):
+    """3.9.14 reports every API 4 call: a record to read, not an alert to anyone."""
+    reply = await api_v2.device_health(
+        batch(api4_call(1, "VISIT_ALREADY_ENDED"), SILENT), device=DEVICE)
+    assert reply["stored"] == 2
+    kinds = [a["alert_type"] for a in server.repo.alerts]
+    assert "api4_call" not in kinds and "silent_session" in kinds
+
+
+@postgres
+async def test_the_dashboard_lists_api4_calls_per_pc(dbs):
+    from test_db_integration import _server, _unserve
+    device = await enrolled_device(dbs.repo)
+    async with dbs.rec.acquire() as conn:
+        await conn.execute("UPDATE devices SET app_version = '3.9.14' WHERE device_id = $1",
+                           device["device_id"])
+    old = await enrolled_device(dbs.repo)              # a second PC, still on 3
+    entries = [api4_call(1, "RECORDING_ENDED", minutes_ago=30, visit_id="V-1",
+                         origin="https://10.0.40.211", session_id="S1"),
+               api4_call(2, "VISIT_ALREADY_ENDED", minutes_ago=20, visit_id="V-1"),
+               api4_call(3, "PREFLIGHT_REFUSED", minutes_ago=10, asked="PUT content-type"),
+               api4_call(4, "RECORDING_ENDED", minutes_ago=60 * 24 * 9)]    # too old
+    for e in entries:
+        e["at"] = datetime.fromisoformat(e["at"])
+    await dbs.repo.store_health(device["device_id"], entries)
+    _server(dbs)
+    try:
+        report = await api_v2.admin_api4_calls(days=7)
+    finally:
+        _unserve()
+    mine = next(p for p in report["pcs"] if p["machine_name"] == "PC" and p["can_report"])
+    assert mine["total"] == 3
+    assert mine["codes"] == {"RECORDING_ENDED": 1, "VISIT_ALREADY_ENDED": 1,
+                             "PREFLIGHT_REFUSED": 1}
+    assert mine["last"]["code"] == "PREFLIGHT_REFUSED"
+    assert mine["last"]["asked"] == "PUT content-type"
+    others = [p for p in report["pcs"] if not p["can_report"]]
+    assert others and all(p["total"] == 0 for p in others)
+    assert [c["code"] for c in report["recent"]] == [
+        "PREFLIGHT_REFUSED", "VISIT_ALREADY_ENDED", "RECORDING_ENDED"]
+    assert report["recent"][2]["visit_id"] == "V-1"
+    assert report["recent"][2]["origin"] == "https://10.0.40.211"
+    assert old["device_id"] != device["device_id"]
+
+
+def test_recorder_versions_compare_as_numbers():
+    assert api_v2._version("3.9.14") >= api_v2.API4_REPORTING_FROM
+    assert api_v2._version("3.9.9") < api_v2.API4_REPORTING_FROM
+    assert api_v2._version("3.10.0") >= api_v2.API4_REPORTING_FROM
+    assert api_v2._version(None) < api_v2.API4_REPORTING_FROM
