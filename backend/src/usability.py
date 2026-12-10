@@ -13,7 +13,10 @@ direction document of 9 Dec 2026); the panel says so.
 One rule, the same everywhere (the sound map's, sound_map.py):
 
   a second has NO SIGNAL when 90% of its 20 ms frames are below RMS 4;
-  no sound      95% or more of the seconds have no signal - every minute lost;
+                (11 Dec 2026, method 2: are digital zeros - a quiet room's hiss
+                is a level, "quiet" below)
+  no sound      95% or more of the seconds have no signal (or are hiss at or
+                below -78 dBFS) - every minute lost;
   too short     a finished recording under 90 s (dashboard.SHORT_CONV) - lost;
   otherwise     lost = the silent start before the sound began
                      + every run of 3 s or more after it (the map's
@@ -55,6 +58,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 import collectors
 import dashboard
+import sound_map
 from api_v2 import require_viewer
 
 router = APIRouter(prefix="/api/v2/dashboard", tags=["dashboard"])
@@ -114,11 +118,16 @@ def speech(track: Optional[bytes]) -> Optional[Dict[str, Any]]:
     sig = total - no_signal
     out = {"seconds": total, "no_signal": no_signal, "good": 0, "fair": 0, "weak": 0,
            "quiet": sig, "floor_dbfs": None, "grade": "E"}
-    if sig < 30 or no_signal >= 0.95 * total:
+    # 11 Dec 2026 (sound map method 2): hiss at or below -78 dBFS is no longer
+    # "no signal" but it is not the room either - it stays out of the floor, as
+    # it was, and is counted with the pauses. The grades are unchanged by it.
+    faint = sum(hist[:sound_map.FAINT_BYTE + 1])
+    heard = sig - faint
+    if heard < 30 or no_signal >= 0.95 * total or sound_map.no_sound(track):
         return out
-    pos = 0.1 * (sig - 1)
-    lo, hi = int(pos), min(sig - 1, int(pos) + 1)
-    a, b = _nth(hist, lo), _nth(hist, hi)
+    pos = 0.1 * (heard - 1)
+    lo, hi = int(pos), min(heard - 1, int(pos) + 1)
+    a, b = _nth(hist, faint + lo), _nth(hist, faint + hi)
     floor = (a + (b - a) * (pos - lo)) - 100.0
     first_active = floor + ACTIVE_DB + 100.0          # as a byte value
     good_b, weak_b = GOOD_DBFS + 100, WEAK_DBFS + 100

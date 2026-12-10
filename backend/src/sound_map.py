@@ -11,6 +11,15 @@ was measured on 300 recordings from five hospitals (26-30 Nov 2026):
     never fell below -75 dBFS (p5 -64, median -51), so a quiet room and a
     muted microphone never overlap.
 
+11 Dec 2026 (method 2): they do overlap. Karail GP-Female's Jabra chain
+suppresses a silent room to hiss of +/-1 step (about -94 dBFS), under RMS 4,
+and 784 of 967 of its recordings were marked "Sound cut" for quiet alone
+(sound-fault diagnosis, 10 Dec: 97 flagged stretches in 30 recordings, not one
+zero sample, none starting in speech). Now a second is "no signal" only when
+its frames are digital zeros - what a muted or blocked microphone gives - and
+the hiss keeps its level. A recording that is 95% zeros or hiss (at or below
+-78 dBFS, the old line) is still "no sound at all": nothing in it can be heard.
+
 Runs of no-signal seconds after the sound first began:
 
     1-2 s    drop      grey   speakerphone gating; normal
@@ -45,8 +54,11 @@ from api_v2 import require_viewer, require_worker
 
 logger = logging.getLogger("aimscribe.sound_map")
 
-NO_SIGNAL = 255          # a track byte: this second had no signal
-DIGITAL_RMS = 4.0        # the recorder's DIGITAL_SILENCE_RMS (16-bit)
+NO_SIGNAL = 255          # a track byte: this second was digital zeros
+DIGITAL_RMS = 4.0        # the old line (16-bit): a whole recording under it has no sound
+ZERO_RMS = 0.05          # under this a piece's or a frame's RMS is digital zeros
+FAINT_BYTE = 22          # a second at or below -78 dBFS (RMS 4): zeros or hiss
+METHOD = 2               # sound_maps.method (059): 1 = the RMS 4 line, 2 = zeros
 DROP_MAX = 2             # 1-2 s: normal gating
 SHORT_MAX = 9            # 3-9 s: a short drop
 CUT_MIN = 10             # 10 s or more: a cut
@@ -60,15 +72,25 @@ WORDS = {"drop": "1-2 s drops only", "short": "short drop", "cut": "sound cut",
 
 
 def level_byte(rms: Optional[float]) -> int:
-    """One second's byte from its mean RMS (16-bit): NO_SIGNAL, or dBFS + 100."""
+    """One second's byte from its mean RMS (16-bit): NO_SIGNAL (zeros), or dBFS + 100."""
     import math
     if rms is None:
         return NO_SIGNAL
     rms = float(rms)
-    if rms < DIGITAL_RMS:
+    if rms < ZERO_RMS:
         return NO_SIGNAL
     db = 20.0 * math.log10(max(rms, 1e-3) / 32768.0)
     return int(max(0, min(100, round(db + 100))))
+
+
+def faint(b: int) -> bool:
+    """A second of zeros, or of hiss at or below the old line (-78 dBFS)."""
+    return b == NO_SIGNAL or b <= FAINT_BYTE
+
+
+def no_sound(track: Optional[bytes]) -> bool:
+    """95% or more of the seconds are zeros or hiss: nothing in it can be heard."""
+    return bool(track) and sum(1 for b in track if faint(b)) >= WHOLE_SHARE * len(track)
 
 
 def runs(track: bytes) -> List[Tuple[int, int]]:
@@ -106,8 +128,7 @@ def summarise(track: Optional[bytes]) -> Dict[str, Any]:
         return out
     total = len(track)
     out["seconds"] = total
-    silent = sum(1 for b in track if b == NO_SIGNAL)
-    if silent >= WHOLE_SHARE * total:
+    if no_sound(track):
         out["worst"] = "no_sound"
         return out
     began = next(i for i, b in enumerate(track) if b != NO_SIGNAL)
@@ -178,24 +199,25 @@ def _pool():
 
 
 async def save(conn, session_id: str, track: Optional[bytes], source: str,
-               unavailable: Optional[str] = None) -> Dict[str, Any]:
+               unavailable: Optional[str] = None, method: int = METHOD) -> Dict[str, Any]:
     s = summarise(track)
     worst = s["worst"] if track else "unavailable"
     await conn.execute("""
         INSERT INTO sound_maps (session_id, track, seconds, worst, lost_seconds, cuts,
                                 short_drops, drops, to_end_seconds, first_lost_at, source,
-                                unavailable, computed_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
+                                unavailable, method, computed_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now())
         ON CONFLICT (session_id) DO UPDATE SET
             track = EXCLUDED.track, seconds = EXCLUDED.seconds, worst = EXCLUDED.worst,
             lost_seconds = EXCLUDED.lost_seconds, cuts = EXCLUDED.cuts,
             short_drops = EXCLUDED.short_drops, drops = EXCLUDED.drops,
             to_end_seconds = EXCLUDED.to_end_seconds,
             first_lost_at = EXCLUDED.first_lost_at, source = EXCLUDED.source,
-            unavailable = EXCLUDED.unavailable, computed_at = now()
+            unavailable = EXCLUDED.unavailable, method = EXCLUDED.method,
+            computed_at = now()
     """, session_id, track, s["seconds"], worst, s["lost_seconds"], s["cuts"],
         s["short_drops"], s["drops"], s["to_end_seconds"], s["first_lost_at"],
-        source if track else "none", (unavailable or None) and unavailable[:200])
+        source if track else "none", (unavailable or None) and unavailable[:200], int(method))
     return {**s, "worst": worst}
 
 
@@ -211,6 +233,9 @@ def window_days() -> int:
 # Said by a worker that also tried the cloud copy. A map stored "unavailable"
 # without these words was made before the copy could be read, and is tried again.
 COPY_TRIED = "no cloud copy could be read"
+# 11 Dec 2026: an old map (method 1) whose audio could not be read again keeps
+# its track, with these words, and is not asked for again.
+NOT_REMEASURED = "not re-measured: "
 
 
 async def _copies(session_id: str) -> List[Dict[str, Any]]:
@@ -252,6 +277,10 @@ async def pending(limit: int = 10, _: None = Depends(require_worker)):
     Refused ones are left out (their audio is erased). Each comes with its
     archive file's path, when it has one, and a download link for every piece
     still in the bucket: the worker reads whichever it has.
+
+    11 Dec 2026: after them, maps made under the old line (method 1) that hold
+    a "no signal" second, newest first, to be measured again (only those can
+    change: method 2 only takes "no signal" away from hiss).
     """
     import asyncio
     limit = max(1, min(int(limit), 50))
@@ -259,18 +288,22 @@ async def pending(limit: int = 10, _: None = Depends(require_worker)):
         rows = await conn.fetch("""
             SELECT s.session_id, s.archive_relpath, COALESCE(s.parts_count, 0) AS parts_count
               FROM sessions s
+              LEFT JOIN sound_maps m ON m.session_id = s.session_id
              WHERE s.closed_at IS NOT NULL
                AND s.closed_at < now() - interval '2 minutes'
                AND s.opened_at > now() - $1::interval
                AND s.confirmation IS DISTINCT FROM 'refused'
                AND EXISTS (SELECT 1 FROM segments g WHERE g.session_id = s.session_id)
-               AND NOT EXISTS (SELECT 1 FROM sound_maps m WHERE m.session_id = s.session_id
-                                 AND (m.worst <> 'unavailable'
-                                      OR (COALESCE(m.unavailable, '') LIKE '%' || $3 || '%'
-                                          AND m.computed_at > now() - interval '7 days')))
-             ORDER BY s.closed_at DESC
+               AND (m.session_id IS NULL
+                    OR (m.worst = 'unavailable'
+                        AND NOT (COALESCE(m.unavailable, '') LIKE '%' || $3 || '%'
+                                 AND m.computed_at > now() - interval '7 days'))
+                    OR (m.method < $4 AND m.track IS NOT NULL
+                        AND position('\\xff'::bytea IN m.track) > 0
+                        AND COALESCE(m.unavailable, '') NOT LIKE $5 || '%'))
+             ORDER BY (m.session_id IS NOT NULL AND m.worst <> 'unavailable'), s.closed_at DESC
              LIMIT $2
-        """, timedelta(days=window_days()), limit, COPY_TRIED)
+        """, timedelta(days=window_days()), limit, COPY_TRIED, METHOD, NOT_REMEASURED)
         pieces: Dict[str, List[Dict[str, Any]]] = {}
         if rows:
             for p in await conn.fetch("""
@@ -312,6 +345,8 @@ class TrackIn(BaseModel):
     track_b64: Optional[str] = Field(None, max_length=LONGEST * 2)
     source: str = Field("pieces", pattern="^(archive|pieces)$")
     unavailable: Optional[str] = Field(None, max_length=200)
+    # 11 Dec 2026: the worker's sound_measure.METHOD; a worker from before says nothing.
+    method: int = Field(1, ge=1, le=METHOD)
 
 
 @worker_router.post("")
@@ -323,8 +358,20 @@ async def store(body: TrackIn, _: None = Depends(require_worker)):
         if not await conn.fetchval("SELECT 1 FROM sessions WHERE session_id = $1",
                                    body.session_id):
             raise HTTPException(status_code=404, detail="no such recording")
-        s = await save(conn, body.session_id, track, body.source,
-                       None if track else (body.unavailable or "the audio could not be read"))
+        why = None if track else (body.unavailable or "the audio could not be read")
+        if track is None:
+            # 11 Dec 2026: a map being measured again whose audio is gone keeps
+            # the track it has; it says so, and is not asked for again.
+            old = await conn.fetchrow("SELECT worst, lost_seconds FROM sound_maps "
+                                      "WHERE session_id = $1 AND track IS NOT NULL",
+                                      body.session_id)
+            if old is not None:
+                await conn.execute("UPDATE sound_maps SET unavailable = $2 "
+                                   "WHERE session_id = $1", body.session_id,
+                                   (NOT_REMEASURED + why)[:200])
+                return {"status": "kept", "worst": old["worst"],
+                        "lost_seconds": old["lost_seconds"]}
+        s = await save(conn, body.session_id, track, body.source, why, body.method)
     return {"status": "stored", "worst": s["worst"], "lost_seconds": s["lost_seconds"]}
 
 
@@ -381,7 +428,7 @@ def timeline(pieces: List[Dict[str, Any]],
                 out.append({"seq_no": gone, "start": round(pos, 1), "missing": True})
         seconds = float(p.get("duration_seconds") or 0)
         out.append({"seq_no": p["seq_no"], "start": round(pos, 1), "seconds": round(seconds, 1),
-                    "silent": p.get("rms_mean") is not None and float(p["rms_mean"]) < DIGITAL_RMS,
+                    "silent": p.get("rms_mean") is not None and float(p["rms_mean"]) < ZERO_RMS,
                     "_from": p.get("captured_start_at"), "_to": p.get("captured_end_at")})
         pos += seconds
         prev = p["seq_no"]

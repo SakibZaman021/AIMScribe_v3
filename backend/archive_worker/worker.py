@@ -332,6 +332,9 @@ class ArchiveWorker:
                 continue
             try:
                 body = self.map_one(session)
+                # 11 Dec 2026: how it was measured, so the server re-measures
+                # maps made under the old "below RMS 4" line (059).
+                body["method"] = sound_measure.METHOD
                 response = self.session.post(
                     f"{self.settings.backend_url}/api/v2/archive/soundmap", json=body,
                     timeout=self.settings.request_timeout, verify=self.settings.verify_tls)

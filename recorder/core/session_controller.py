@@ -125,6 +125,11 @@ def _origins_version() -> int:
 # muted or dead microphone delivers. A quiet room with a working one measures in
 # the tens; 4 is far under any real room.
 DIGITAL_SILENCE_RMS = 4.0
+# 11 Dec 2026: not quite. Behind the Jabra's noise suppression a silent room is
+# hiss of +/-1 step (mean RMS 0.3-1), under the line above; Karail GP-Female
+# sent at least 225 "no sound" alerts for pauses alone (sound-fault diagnosis,
+# 10 Dec). Under this a segment is zeros - muted or blocked for certain.
+ZERO_RMS = 0.05
 
 
 class SessionError(RuntimeError):
@@ -225,6 +230,7 @@ class SegmentSink:
     spool: SessionSpool
     consecutive_silent: int = 0
     silence_alerted: bool = False
+    heard_sound: bool = False         # a segment at or over DIGITAL_SILENCE_RMS so far
 
 
 class SessionController:
@@ -1785,7 +1791,13 @@ class SessionController:
         # not a fault, and are never reported (the old noise-floor test warned
         # while the doctor was talking into a laptop microphone). Two segments
         # in a row, and cleared the moment sound comes back.
-        if sealed.rms_mean < DIGITAL_SILENCE_RMS:
+        # 11 Dec 2026: once the recording has had sound, only zeros count - hiss
+        # then is a pause with the Jabra's noise suppression on. Hiss from the
+        # very start still counts: that microphone may hear nothing at all.
+        if sealed.rms_mean >= DIGITAL_SILENCE_RMS:
+            sink.heard_sound = True
+        if sealed.rms_mean < ZERO_RMS or (sealed.rms_mean < DIGITAL_SILENCE_RMS
+                                          and not sink.heard_sound):
             sink.consecutive_silent += 1
             if sink.consecutive_silent >= 2 and not sink.silence_alerted:
                 sink.silence_alerted = True

@@ -577,8 +577,10 @@ async def _copies(conn, clinic: Optional[List[str]] = None) -> Dict[str, Any]:
 # The Recordings panel's states beside the confirmation ones (`s` = sessions,
 # `g` = the recording's grant). One definition for the list and its counts.
 # 1 Dec 2026: a silent piece (the recorder's line, RMS 4) after a piece with sound.
+# 11 Dec 2026: a piece of zeros (muted or blocked) after one with sound; a
+# piece of hiss is a quiet room (sound_map.py, method 2).
 _PIECE_CUT = ("EXISTS (SELECT 1 FROM segments q WHERE q.session_id = s.session_id "
-              "AND q.rms_mean < 4 AND EXISTS (SELECT 1 FROM segments p "
+              "AND q.rms_mean < 0.05 AND EXISTS (SELECT 1 FROM segments p "
               "WHERE p.session_id = s.session_id AND p.seq_no < q.seq_no AND p.rms_mean >= 4))")
 _NOT_JABRA_MIC = "m NOT ILIKE '%jabra%' AND m NOT ILIKE 'echo cancelling speakerphone (j%'"
 RECORDING_STATES: Dict[str, str] = {
@@ -833,7 +835,7 @@ async def recordings(from_date: Optional[str] = Query(None, alias="from"),
                    (SELECT m.track FROM sound_maps m WHERE m.session_id = s.session_id)
                        AS sound_track,
                    (SELECT COALESCE(sum(q.duration_seconds), 0) FROM segments q
-                     WHERE q.session_id = s.session_id AND q.rms_mean < 4
+                     WHERE q.session_id = s.session_id AND q.rms_mean < 0.05
                        AND EXISTS (SELECT 1 FROM segments p WHERE p.session_id = s.session_id
                                      AND p.seq_no < q.seq_no AND p.rms_mean >= 4))
                        AS pieces_lost_seconds,

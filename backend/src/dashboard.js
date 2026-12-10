@@ -1044,7 +1044,7 @@ function soundVerdict(m, md) {
   const start = runs.find((r) => r.k === "start");
   let icon, tone, line;
   if (s.worst === "no_sound") {
-    icon = "🔴"; tone = "bad"; line = "No sound at all: the microphone gave zeros for the whole recording.";
+    icon = "🔴"; tone = "bad"; line = "No sound at all: the microphone gave zeros or only faint hiss for the whole recording.";
   } else if (n < SOUND_SHORT) {
     icon = "⚪"; tone = "quiet"; line = `Too short to judge (${n} s).`;
   } else if (lost) {
@@ -1146,7 +1146,7 @@ function soundMapHtml(m) {
     g += `<rect x="${L}" y="${y(floor + 6)}" width="${W - L - R}" height="${y(-75) - y(floor + 6)}" class="smquiet"/>`;
   }
   g += `<line x1="${L}" x2="${W - R}" y1="${y(-78)}" y2="${y(-78)}" class="smfloor"/>`
-    + `<text x="${W - R - 4}" y="${y(-78) + 13}" text-anchor="end" class="smfloortxt">no signal below -78</text>`;
+    + `<text x="${W - R - 4}" y="${y(-78) + 13}" text-anchor="end" class="smfloortxt">very quiet below -78</text>`;
   runs.forEach((r) => {
     g += `<rect x="${x(r.a)}" y="${T}" width="${Math.max(1.5, x(r.a + r.L) - x(r.a))}" height="${bottom - T}" class="smrun ${r.k}"/>`;
   });
@@ -1187,7 +1187,7 @@ function soundMapHtml(m) {
     + `<span><i class="dia alert"></i>log entry: see the log below</span>`
     + `<span>Drag across the map to read each second${SM.canPlay ? "; click a point to play from there" : ""}.</span></div>`;
   return soundVerdict(m, md) + soundChips(md) + svg + lanes + soundHappened(m, md) + soundLog(m)
-    + `<p class="smnote">No signal = the microphone gave zeros (muted, or blocked by Windows); a quiet room never falls that low.`
+    + `<p class="smnote">No signal = the microphone gave zeros (muted, or blocked by Windows). A silent room behind the Jabra's noise suppression can fall below -78 dBFS: that is a quiet room, not lost sound.`
     + `${m.computed_at ? ` Measured ${when(m.computed_at)}.` : ""}</p>`;
 }
 
