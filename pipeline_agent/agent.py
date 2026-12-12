@@ -524,10 +524,19 @@ class Job:
         inputs = self.server.call("GET", f"/jobs/{self.id}/inputs",
                                   headers={"X-Pipeline-Ticket": self.ticket}).json()
         if isinstance(self.command, Deliverer):
+            withheld = self.command.incomplete(inputs)
+            if withheld:
+                # 13 Dec 2026, the owner: the audit gets a consultation only when the
+                # prescription, the transcript and the NER all have content
+                log.info("Withheld %s: %s", archive_name({"keep_as": inputs.get("keep_as"),
+                                                          "job_id": self.id}), withheld)
+                self._post("metrics", {"scores": {}, "details": {"withheld": withheld}},
+                           {"model": "aimscribe-delivery", "model_version": "2"})
+                return
             files = self.command.deliver(inputs)
             # the receipt: the job is done once the three files are in the folder
             self._post("metrics", {"scores": {}, "details": {"delivered": files}},
-                       {"model": "aimscribe-delivery", "model_version": "1"})
+                       {"model": "aimscribe-delivery", "model_version": "2"})
             return
         if isinstance(self.command, ModelService):
             service = self.command
@@ -587,6 +596,25 @@ class Deliverer:
         part.write_text(json.dumps(body, ensure_ascii=False, indent=1), encoding="utf-8")
         os.chmod(part, 0o660)
         os.replace(part, path)
+
+    @staticmethod
+    def incomplete(inputs: Dict[str, Any]) -> Optional[str]:
+        """
+        Why a consultation is NOT delivered, or None (13 Dec 2026, the owner: only
+        consultations with a prescription, a transcript and NER that all have
+        content). Missing parts are "not ready yet" (deliver() raises, the job is
+        tried again); parts that arrived empty are final, so they are withheld.
+        """
+        if not all(inputs.get(k) for k in ("original", "transcript", "ner")):
+            return None                                     # not ready: deliver() raises
+        prescription = inputs["original"].get("prescription") or {}
+        if not (prescription.get("items") or prescription.get("diagnoses")):
+            return "no prescription with medicines or diagnoses in CMED"
+        if not str(inputs["transcript"].get("text") or "").strip():
+            return "empty transcript"
+        if not inputs["ner"].get("entities"):
+            return "empty NER (0 entities)"
+        return None
 
     def deliver(self, inputs: Dict[str, Any]) -> list:
         missing = [k for k in ("original", "transcript", "ner") if not inputs.get(k)]
