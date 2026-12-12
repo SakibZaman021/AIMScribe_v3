@@ -30,6 +30,7 @@ from fastapi.responses import HTMLResponse, Response
 import api_v2
 import collectors
 import environment
+import reviews
 from api_v2 import require_admin, require_viewer
 from integrity import safe_identifier
 
@@ -695,6 +696,7 @@ async def recording_facets(from_date: Optional[str] = Query(None, alias="from"),
                            doctor_id: Optional[str] = None,
                            find: Optional[str] = None,
                            shift: Optional[str] = None,
+                           request: Request = None,
                            _: None = Depends(require_viewer),
                            scope: Any = Depends(collectors.hospital_scope)):
     """
@@ -722,12 +724,36 @@ async def recording_facets(from_date: Optional[str] = Query(None, alias="from"),
         """, *args)
         where, args = _recording_filter(from_date, to_date, scope, hospital_id=hospital_id,
                                         doctor_id=doctor_id, find=find, shift=shift)
+        # 12 Dec 2026: how many are heard by this person, and rated each way.
+        me = await _reviewer_email(request)
+        if me is not None:
+            args.append(me)
+        if me is not None or await _sees_reviews(request):
+            counted += ",\n" + reviews.count_columns(f"${len(args)}" if me else None)
         row = await conn.fetchrow(f"""
             SELECT count(*) AS total, {counted} {join}
              WHERE {' AND '.join(where)}
         """, *args)
     return {"doctors": [{"doctor_id": r["doctor_id"], "recordings": r["n"]} for r in doctors],
             "counts": {k: int(v or 0) for k, v in dict(row).items()} if row else {}}
+
+
+async def _reviewer_email(request: Any) -> Optional[str]:
+    """12 Dec 2026: the signed-in admin or researcher, whose listening is tracked."""
+    if not isinstance(request, Request) or request.headers.get("x-admin-key"):
+        return None
+    import portal
+    person = await portal.person_for(request)
+    return person.email if person is not None and person.role in reviews.REVIEWERS else None
+
+
+async def _sees_reviews(request: Any) -> bool:
+    """Ratings are shown to admins and researchers, and to the admin key."""
+    if not isinstance(request, Request):
+        return False
+    if request.headers.get("x-admin-key"):
+        return True
+    return await _reviewer_email(request) is not None
 
 
 @router.get("/recordings")
@@ -740,6 +766,7 @@ async def recordings(from_date: Optional[str] = Query(None, alias="from"),
                      search: Optional[str] = None,
                      find: Optional[str] = None,
                      shift: Optional[str] = None,
+                     review: Optional[str] = None,
                      limit: int = 100,
                      request: Request = None,
                      _: None = Depends(require_viewer),
@@ -754,6 +781,8 @@ async def recordings(from_date: Optional[str] = Query(None, alias="from"),
 
     `find` (26 Nov 2026): a patient ID or a visit ID, exactly.
     `shift` (26 Nov 2026): morning | evening, by when the recording opened.
+    `review` (12 Dec 2026): unheard | heard (by the signed-in person) |
+    good | mediocre | bad | unrated - the content rating.
     """
     limit = max(1, min(limit if isinstance(limit, int) else 100, 500))
     where, args = _recording_filter(
@@ -764,6 +793,16 @@ async def recordings(from_date: Optional[str] = Query(None, alias="from"),
     elif state:
         args.append(state)
         where.append(f"s.confirmation = ${len(args)}")
+    # 12 Dec 2026: heard to the end by this person, and the content rating.
+    me = await _reviewer_email(request)
+    shows_reviews = me is not None or await _sees_reviews(request)
+    if review in reviews.REVIEW_FILTERS and shows_reviews:
+        needs_me = review in ("heard", "unheard") and me is not None
+        if needs_me:
+            args.append(me)
+        clause = reviews.filter_clause(review, f"${len(args)}" if needs_me else None)
+        if clause:
+            where.append(clause)
 
     args.append(sorted(api_v2.INTERNAL_PAUSES))
     holds = f"${len(args)}"
@@ -869,12 +908,17 @@ async def recordings(from_date: Optional[str] = Query(None, alias="from"),
                     "file_stem": p["file_stem"], "rule": p["rule"],
                     "needs_review": p["needs_review"],
                     "start_seconds": p["start_seconds"], "end_seconds": p["end_seconds"]})
+        # 12 Dec 2026: the rating, and who has heard it to the end.
+        reviewed = await reviews.fields_for(conn, ids, me) if shows_reviews else {}
 
     times = await _cmed_message_times(rows)
     listed = [{**_recording_row(r), "files": parts.get(r["session_id"], []),
-               **times.get(r["session_id"], {})} for r in rows]
+               **times.get(r["session_id"], {}), **reviewed.get(r["session_id"], {})}
+              for r in rows]
     if await is_collector(request):
         listed = [for_collector(r) for r in listed]
+    if not shows_reviews:
+        listed = [reviews.without_review(r) for r in listed]
     return {"count": len(rows), "recordings": listed}
 
 
