@@ -254,6 +254,11 @@ REQUIRED: List[Tuple[str, str, str, str]] = [
     # Without it the sound map cannot be stored, nor old maps measured again.
     ("059_v3_sound_map_zeros.sql", "recordings", "column sound_maps.method",
      _column("sound_maps", "method")),
+    # Without them the Recordings panel cannot show or save ratings and listening.
+    ("060_v3_recording_review.sql", "recordings", "table recording_ratings",
+     _table("recording_ratings")),
+    ("060_v3_recording_review.sql", "recordings", "table recording_listens",
+     _table("recording_listens")),
     ("clinical/001_aims_clinical.sql", "clinical", "table encounters", _table("encounters")),
     # Without it a visit's files are not registered and v_visit_folder is missing.
     ("clinical/006_visit_folder.sql", "clinical", "table visit_objects",

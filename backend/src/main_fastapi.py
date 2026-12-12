@@ -295,6 +295,9 @@ app.include_router(bulk.router)
 # The Data & Lab page: what reached the lab and came back (datalab.py, 2 Dec 2026).
 import datalab  # noqa: E402
 app.include_router(datalab.router)
+# Listening progress and the content rating on the Recordings panel (reviews.py, 12 Dec 2026).
+import reviews  # noqa: E402
+app.include_router(reviews.router)
 # Channel B: CMED's server sends API 2 and prescriptions here (SRS 3.2 §6.2).
 app.include_router(clinical_router)
 # Interface 4: the same, in plain JSON keyed by CMED's visit_id (clinical_v4.py).

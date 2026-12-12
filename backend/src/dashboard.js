@@ -904,13 +904,54 @@ const timeOf = (v) => { const m = /(\d{2}:\d{2})/.exec(String(v || "")); return 
 
 function filesText(r) {
   const files = r.files || [];
-  if (!files.length) return esc(r.patient_id || "–");
+  if (!files.length) return r.patient_id ? pidHtml(r, r.patient_id, 0) : "–";
   return files.map((f) => {
     const from = files.length > 1
       ? ` <span class="hint">from ${num(Math.round(f.start_seconds || 0))} s</span>` : "";
     const flag = f.needs_review ? " " + tag("warn", "review") : "";
-    return `${esc(f.patient_id)} ${tag("quiet", f.rule || "")}${from}${flag}`;
+    return `${pidHtml(r, f.patient_id, files.length > 1 ? f.part_no : 0)} ${tag("quiet", f.rule || "")}${from}${flag}`;
   }).join("<br>");
+}
+
+/* 12 Dec 2026 (the owner): a recording heard to the end is marked on its
+   patient ID - purple with a tick - for the person who heard it; hover says
+   who else has. The row's background stays for "playing now". A recording
+   cut into several patient files is marked file by file (part 0 = whole). */
+function showsReviews() {
+  return !PORTAL || PORTAL.role === "admin" || PORTAL.role === "researcher";
+}
+
+function pidHtml(r, id, part) {
+  if (!r.heard && !r.heard_by) return esc(id || "–");
+  const mine = (r.heard || {})[String(part || 0)] || null;
+  const others = (r.heard_by || [])
+    .filter((h) => (h.part || 0) === (part || 0) && !(PORTAL && h.by === PORTAL.email));
+  const done = !!(mine && mine.full_at);
+  const lines = [];
+  if (done) lines.push(`You heard it to the end (${when(mine.full_at)})`);
+  else if (mine) lines.push(`You have heard ${mine.pct}% of it`);
+  for (const o of others) lines.push(`${o.by} heard it to the end (${when(o.at)})`);
+  const tipText = lines.length ? lines.join(" · ") : "Not heard to the end by anyone yet";
+  const pct = mine && !done && mine.pct > 0 ? `<span class="heardpct">${mine.pct}% heard</span>` : "";
+  return `<span class="pid${done ? " heard" : ""}" data-tip="${esc(tipText)}">${esc(id || "–")}</span>${pct}`;
+}
+
+/* 12 Dec 2026: Good, Mediocre or Bad content - one rating per recording, by a
+   researcher (their hospitals) or an admin. The choices open on hover or tap. */
+const RATE_WORDS = {
+  good: ["Good", "Clear, the whole visit is there"],
+  mediocre: ["Mediocre", "Usable, but parts are lost or noisy"],
+  bad: ["Bad", "Mostly unusable"],
+};
+
+function rateChip(r) {
+  const v = r.review && r.review.rating;
+  const can = !!PORTAL && mayListen(r);
+  if (!v && !can) return `<span class="hint">–</span>`;
+  const by = v ? `${RATE_WORDS[v][0]} content · rated by ${r.review.by} (${when(r.review.at)})` : "";
+  return `<button type="button" class="rate${v ? " " + v : ""}${can ? "" : " readonly"}"`
+    + ` data-rate="${esc(r.session_id)}"${can ? ` aria-haspopup="menu"` : ` data-tip="${esc(by)}"`}`
+    + ` aria-label="${esc(v ? by : "Rate the content")}">${esc(v ? RATE_WORDS[v][0] : "Rate")}</button>`;
 }
 
 function storedTag(r) {
@@ -1539,10 +1580,11 @@ function recordingsTable(list) {
   const showClinic = !$("clinic").value;
   // 1 Dec 2026: a data collector sees no length (the server sends none).
   const showLength = !(PORTAL && PORTAL.role === "collector");
+  const showReview = showsReviews();       // 12 Dec 2026: the content rating
   return `<table><thead><tr><th>Date</th>${showClinic ? "<th>Clinic</th>" : ""}<th>PC</th><th>Doctor</th>`
     + `<th>Patient files and rule</th><th>Visit</th>${showLength ? `<th class="num">Length</th>` : ""}<th>Microphone</th>`
     + `<th>CMED</th><th>Demographics</th><th>Prescription</th><th>Status</th><th>Doctor's log</th>`
-    + `<th>Stored</th><th>Listen · download</th><th>Pieces</th><th>Folder on server</th></tr></thead><tbody>`
+    + `<th>Stored</th><th>Listen · download</th>${showReview ? "<th>Content</th>" : ""}<th>Pieces</th><th>Folder on server</th></tr></thead><tbody>`
     + list.map((r) => {
         const rel = r.archive_relpath || "";
         const folder = rel ? rel.replace(/\/[^/]*$/, "") : "";
@@ -1593,6 +1635,7 @@ function recordingsTable(list) {
           + td("Doctor's log", doctorLog(r), "wrap")
           + td("Stored", storedTag(r))
           + td("Listen · download", audioLinks(r))
+          + (showReview ? td("Content", rateChip(r)) : "")
           + td("Pieces", piecesButton(r))
           + td("Folder", folder
             ? `<span title="${esc(folder)}">${esc(folder)}</span>`
@@ -1716,6 +1759,37 @@ $("recFind").addEventListener("keydown", (e) => {
   if (e.key === "Enter") { clearTimeout(findTimer); loadRecordings(); }
 });
 
+/* 12 Dec 2026: Review - heard to the end by you, and the content rating -
+   with how many of the chosen recordings are in each. */
+const REVIEW_LABELS = { "": "All", unheard: "Not heard by me", heard: "Heard by me",
+  good: "Good content", mediocre: "Mediocre content", bad: "Bad content", unrated: "Not rated" };
+function fillReviewMenu() {
+  const field = $("recReviewField");
+  field.hidden = !showsReviews();
+  if (field.hidden) return;
+  const c = FACETS || {};
+  const total = c.total;
+  const counts = { "": total, heard: c.review_heard,
+    unheard: c.review_heard != null && total != null ? total - c.review_heard : null,
+    good: c.review_good, mediocre: c.review_mediocre, bad: c.review_bad, unrated: c.review_unrated };
+  const sel = $("recReview");
+  for (const o of sel.options) {
+    // The heard choices need a signed-in person: the admin key has no "me".
+    o.hidden = !PORTAL && (o.value === "heard" || o.value === "unheard");
+    const n = counts[o.value];
+    o.textContent = REVIEW_LABELS[o.value] + (n != null ? ` (${num(n)})` : "");
+  }
+  if (sel.selectedOptions[0] && sel.selectedOptions[0].hidden) sel.value = "";
+}
+function reviewSummary() {
+  if (!showsReviews() || !FACETS || FACETS.review_unrated == null) return "";
+  const total = FACETS.total || 0;
+  const rated = total - (FACETS.review_unrated || 0);
+  return (FACETS.review_heard != null ? ` · heard by you ${num(FACETS.review_heard)} of ${num(total)}` : "")
+    + ` · rated ${num(rated)}`;
+}
+$("recReview").addEventListener("change", () => loadRecordings());
+
 async function loadRecordings() {
   const clinic = $("clinic").value;
   const label = clinic ? $("clinic").selectedOptions[0].textContent : "All clinics";
@@ -1737,11 +1811,14 @@ async function loadRecordings() {
       FACETS = facets.counts || null;
     }
     drawStateFilters();
+    fillReviewMenu();
     const doctor = $("recDoctor").value;
+    const review = showsReviews() ? $("recReview").value : "";
     const params = { ...range, limit: 200 };
     if (doctor) params.doctor_id = doctor;
     if (find) params.find = find;
     if (STATE) params.state = STATE;
+    if (review) params.review = review;
     const d = await api("/recordings", params);
     if (seq !== recSeq) return;
     const list = d.recordings || [];
@@ -1751,7 +1828,7 @@ async function loadRecordings() {
     $("recHint").textContent = `${label}${doctor ? ` · ${doctor}` : ""}`
       + `${shift ? ` · ${shift} shift` : ""}`
       + `${find ? ` · “${find}”` : ""} · ${num(list.length)}`
-      + `${list.length >= 200 ? " (first 200)" : ""} · newest first`;
+      + `${list.length >= 200 ? " (first 200)" : ""} · newest first` + reviewSummary();
   } catch (err) {
     if (seq !== recSeq) return;
     $("recTable").innerHTML = empty("Could not load recordings", err.message);
@@ -4173,4 +4250,178 @@ function bufferedTo(audio) {
     on("previoustrack", () => step(-1));
     on("nexttrack", () => step(1));
   }
+})();
+
+/* ============================================================
+   12 Dec 2026: the content rating's menu, and what the player has heard.
+   ============================================================ */
+
+function rowOf(sid) { return REC_LIST.find((r) => r.session_id === sid) || null; }
+function cellOf(sid, label) {
+  const tr = document.querySelector(`#recTable tr[data-sid="${CSS.escape(sid)}"]`);
+  return tr ? tr.querySelector(`td[data-label="${label}"]`) : null;
+}
+function redrawReview(r) {
+  const pid = cellOf(r.session_id, "Patient");
+  if (pid) pid.innerHTML = filesText(r);
+  const content = cellOf(r.session_id, "Content");
+  if (content) content.innerHTML = rateChip(r);
+}
+
+async function reviewCall(method, path, body, keepalive) {
+  const response = await fetch(`/api/v2/dashboard${path}`, {
+    method, keepalive: !!keepalive,
+    headers: { ...portalHeaders(), Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify(body) });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.detail || `Server error ${response.status}`);
+  return data;
+}
+
+/* The menu: opens on hover (and on a click or tap, for touch screens and the
+   keyboard), stays while the pointer is on the chip or the menu. */
+const RATE = { sid: null, chip: null, closeTimer: null };
+const rateMenu = $("rateMenu");
+
+function openRateMenu(chip) {
+  clearTimeout(RATE.closeTimer);
+  const r = rowOf(chip.dataset.rate);
+  if (!r) return;
+  RATE.sid = r.session_id; RATE.chip = chip;
+  const now = r.review && r.review.rating;
+  rateMenu.innerHTML = Object.entries(RATE_WORDS).map(([k, [word, why]]) =>
+      `<button type="button" role="menuitemradio" data-pick="${k}" aria-pressed="${now === k}">`
+      + `<span class="rate ${k}">${word}</span><span class="why">${esc(why)}</span></button>`).join("")
+    + (now ? `<button type="button" class="clear" data-pick="">Clear the rating</button>`
+           + `<div class="who">Rated by ${esc(r.review.by)} · ${esc(when(r.review.at))}</div>` : "");
+  rateMenu.hidden = false;
+  const box = chip.getBoundingClientRect();
+  const menu = rateMenu.getBoundingClientRect();
+  let top = box.bottom + 4;
+  if (top + menu.height > innerHeight - 8) top = Math.max(8, box.top - menu.height - 4);
+  rateMenu.style.top = `${top}px`;
+  rateMenu.style.left = `${Math.max(8, Math.min(box.left, innerWidth - menu.width - 8))}px`;
+  hideTip();
+}
+function closeRateMenu() {
+  clearTimeout(RATE.closeTimer);
+  rateMenu.hidden = true;
+  RATE.sid = null; RATE.chip = null;
+}
+function closeRateMenuSoon() {
+  clearTimeout(RATE.closeTimer);
+  RATE.closeTimer = setTimeout(closeRateMenu, 300);
+}
+
+document.addEventListener("mouseover", (e) => {
+  const chip = e.target.closest && e.target.closest(".rate[data-rate]:not(.readonly)");
+  if (chip && RATE.chip !== chip) openRateMenu(chip);
+  else if (chip || (e.target.closest && e.target.closest("#rateMenu"))) clearTimeout(RATE.closeTimer);
+});
+document.addEventListener("mouseout", (e) => {
+  if (rateMenu.hidden || !e.target.closest) return;
+  const from = e.target.closest(".rate[data-rate], #rateMenu");
+  const to = e.relatedTarget && e.relatedTarget.closest && e.relatedTarget.closest(".rate[data-rate], #rateMenu");
+  if (from && !to) closeRateMenuSoon();
+});
+document.addEventListener("click", async (e) => {
+  const chip = e.target.closest(".rate[data-rate]:not(.readonly)");
+  if (chip && !e.target.closest("#rateMenu")) {
+    if (RATE.chip === chip && !rateMenu.hidden && e.detail === 0) { closeRateMenu(); return; }
+    openRateMenu(chip);
+    if (e.detail === 0) { const first = rateMenu.querySelector("button"); if (first) first.focus(); }
+    return;
+  }
+  const pick = e.target.closest("#rateMenu [data-pick]");
+  if (pick && RATE.sid) {
+    const sid = RATE.sid;
+    const r = rowOf(sid);
+    const rating = pick.dataset.pick || null;
+    closeRateMenu();
+    if (!r) return;
+    const before = r.review;
+    r.review = rating ? { rating, by: PORTAL ? PORTAL.email : "", at: new Date().toISOString() } : null;
+    redrawReview(r);
+    try {
+      const saved = await reviewCall("PUT", `/recordings/${encodeURIComponent(sid)}/rating`, { rating });
+      r.review = saved.review;
+    } catch (err) {
+      r.review = before;
+      alert(`The rating was not saved: ${err.message}`);
+    }
+    redrawReview(r);
+    return;
+  }
+  if (!rateMenu.hidden && !e.target.closest("#rateMenu")) closeRateMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !rateMenu.hidden) {
+    const chip = RATE.chip;
+    closeRateMenu();
+    if (chip) chip.focus();
+  }
+});
+document.addEventListener("scroll", () => { if (!rateMenu.hidden) closeRateMenu(); }, true);
+
+/* What the player has heard: whole seconds actually played - a jump (the
+   10-second buttons, the slider, the sound graph) is not "heard". Sent every
+   10 seconds while playing, on pause, at the end, when another recording
+   starts, and as the page closes. */
+const HEARD = { sid: null, part: 0, last: null, seconds: 0, ranges: [] };
+
+function heardAdd(a, b) {
+  const list = HEARD.ranges;
+  const last = list[list.length - 1];
+  if (last && a <= last[1] && b >= last[0]) { last[0] = Math.min(last[0], a); last[1] = Math.max(last[1], b); }
+  else list.push([a, b]);
+}
+
+function heardFlush(keepalive) {
+  if (!HEARD.sid || !HEARD.ranges.length || !HEARD.seconds) return;
+  const sid = HEARD.sid, part = HEARD.part;
+  const body = { part: part || null, seconds: HEARD.seconds, ranges: HEARD.ranges.slice(0, 500) };
+  HEARD.ranges = [];
+  reviewCall("POST", `/recordings/${encodeURIComponent(sid)}/heard`, body, keepalive).then((d) => {
+    const r = rowOf(sid);
+    if (!r) return;
+    r.heard = r.heard || {};
+    r.heard[String(part || 0)] = { pct: d.heard_pct, full_at: d.fully_heard_at };
+    if (d.fully_heard_at && PORTAL) {
+      r.heard_by = (r.heard_by || []).filter((h) => !(h.by === PORTAL.email && (h.part || 0) === (part || 0)));
+      r.heard_by.push({ by: PORTAL.email, part: part || 0, at: d.fully_heard_at });
+    }
+    redrawReview(r);
+  }).catch(() => { /* kept on the server next time: what was heard is heard again */ });
+}
+
+(function wireHeard() {
+  const audio = $("plAudio");
+  const tracking = () => !!PORTAL && (PORTAL.role === "admin" || PORTAL.role === "researcher");
+  const restart = () => { HEARD.last = audio.currentTime; };
+  audio.addEventListener("timeupdate", () => {
+    if (!tracking() || !PLAYER.sid || !audio.getAttribute("src")) return;
+    const part = PLAYER.part || 0;
+    if (HEARD.sid !== PLAYER.sid || HEARD.part !== part) {
+      heardFlush();
+      HEARD.sid = PLAYER.sid; HEARD.part = part; HEARD.ranges = []; HEARD.last = audio.currentTime;
+    }
+    if (isFinite(audio.duration) && audio.duration > 0) HEARD.seconds = audio.duration;
+    const t = audio.currentTime;
+    if (!audio.paused && !audio.seeking && HEARD.last != null) {
+      const step = t - HEARD.last;
+      if (step > 0 && step <= 1.5 * (audio.playbackRate || 1) + 0.75) {
+        heardAdd(Math.floor(HEARD.last), Math.floor(t) + 1);
+      }
+    }
+    HEARD.last = t;
+  });
+  audio.addEventListener("seeked", restart);
+  audio.addEventListener("play", restart);
+  audio.addEventListener("pause", () => heardFlush());
+  audio.addEventListener("ended", () => {
+    if (isFinite(audio.duration)) heardAdd(Math.floor(HEARD.last || 0), Math.ceil(audio.duration));
+    heardFlush();
+  });
+  setInterval(() => { if (!audio.paused) heardFlush(); }, 10000);
+  addEventListener("pagehide", () => heardFlush(true));
 })();
