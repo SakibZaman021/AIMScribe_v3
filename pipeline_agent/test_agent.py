@@ -122,7 +122,7 @@ def test_delivery_puts_the_three_files_under_the_archive_name(tmp_path):
     assert sorted(p.name for p in folder.iterdir()) == sorted(
         [STEM + ".json", STEM + ".v1.transcript.json", STEM + ".v1.ner.json"])
     assert json.loads((folder / (STEM + ".json")).read_text(encoding="utf-8")) == DELIVERY["original"]
-    assert json.loads((folder / (STEM + ".v1.ner.json")).read_text(encoding="utf-8")) == DELIVERY["ner"]
+    assert json.loads((folder / (STEM + ".v1.ner.json")).read_text(encoding="utf-8")) == {"file_stem": STEM, **DELIVERY["ner"]}
     receipt = [c for c in server.calls if c[1].endswith("/results/metrics")][0][2]
     assert receipt["model"] == "aimscribe-delivery" and receipt["data"]["scores"] == {}
     assert len(receipt["data"]["details"]["delivered"]) == 3
@@ -592,3 +592,40 @@ def test_keep_dir_and_keep_key_go_together_and_only_for_a_lab(tmp_path):
             "--command", "true", "--work", str(tmp_path / "w")]
     with pytest.raises(SystemExit):
         agent.main(base + ["--role", "lab", "--keep-dir", str(tmp_path / "k")])
+
+
+NAMED_MODEL = Path(tempfile.gettempdir()) / "aimscribe_named_model.py"
+NAMED_MODEL.write_text("""
+import json, os, sys
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+seen = {"wav": os.path.basename(args["--audio"]), "env": os.environ.get("AIMS_ARCHIVE_NAME")}
+json.dump({"language": "bn", "text": json.dumps(seen)}, open(args["--out"] + "/transcript.json", "w"))
+json.dump({"entities": []}, open(args["--out"] + "/ner.json", "w"))
+json.dump({"model": "fake", "model_version": "1"}, open(args["--out"] + "/model.json", "w"))
+""", encoding="utf-8")
+
+
+def test_the_lab_model_sees_only_the_archive_name(tmp_path):
+    """12 Dec 2026, the owner: patient_doctor_hospital_visit_start_end_date is the
+    only name a recording has; the model never sees a job or recording ID."""
+    private, public = pipeline_seal.new_box_key()
+    job = {**a_job(), "keep_as": {"folder": DELIVERY["keep_as"]["folder"], "name": STEM + ".v1"}}
+    sealed = b"".join(pipeline_seal.seal([AUDIO], len(AUDIO), public, job["job_id"]))
+    server = FakeServer(sealed)
+    agent.Job(server, job, "lab", f'"{sys.executable}" "{NAMED_MODEL}"', tmp_path, private).run()
+    posted = [b for m, p, b, h in server.calls if p.endswith("/results/transcript")]
+    assert posted, [c[1] for c in server.calls]
+    seen = json.loads(posted[0]["data"]["text"])
+    assert seen == {"wav": STEM + ".wav", "env": STEM}
+    assert agent.archive_name({"job_id": "lab_x"}) == "lab_x"          # no name sent: the ID, never empty
+
+
+def test_delivered_transcript_and_ner_carry_the_archive_name(tmp_path):
+    inbox, work = Path(tempfile.mkdtemp(prefix="in")), tmp_path / "work"
+    work.mkdir()
+    agent.Job(FakeServer(inputs=DELIVERY), a_job(job_id="cmp_" + "f" * 32), "metrics",
+              agent.Deliverer(inbox), work, None).run()
+    folder = inbox / DELIVERY["keep_as"]["folder"]
+    for suffix in (".v1.transcript.json", ".v1.ner.json"):
+        body = json.loads((folder / (STEM + suffix)).read_text(encoding="utf-8"))
+        assert body["file_stem"] == STEM
