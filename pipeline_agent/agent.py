@@ -13,6 +13,12 @@ so the model side is one plain command that reads files and writes files:
 
     model.json  {"model": "...", "model_version": "...", "weights_sha256": "<64 hex>"}
 
+    The recording's only name (12 Dec 2026, the owner): its archive name,
+    patient_doctor_hospital_visit_start_end_date. The WAV is <that name>.wav, the
+    command also gets it in AIMS_ARCHIVE_NAME (and its folder in AIMS_ARCHIVE_FOLDER),
+    and a model service receives the upload under that file name. Name results
+    by it, never by a job or recording ID.
+
 Or, for a model that already runs as an HTTP service on this machine
 (--model-url instead of --command; loopback only, so audio never leaves it):
 
@@ -357,7 +363,7 @@ class ModelService:
         with open(wav, "rb") as handle:
             return self._answer(self.http.post(
                 self.url + self.paths["transcribe"], headers=self.headers,
-                files={"audio": ("audio.wav", handle, "audio/wav")},
+                files={"audio": (wav.name, handle, "audio/wav")},   # the archive name
                 data={"language": "bn"}, timeout=COMMAND_TIMEOUT), "transcribe")
 
     def ner(self, transcript: Dict[str, Any]) -> Dict[str, Any]:
@@ -381,6 +387,17 @@ def _loopback(host: str) -> bool:
         return False
 
 
+def archive_name(job: Dict[str, Any]) -> str:
+    """
+    The recording's own archive name, patient_doctor_hospital_visit_start_end_date
+    (12 Dec 2026, the owner: the only name a recording may have in every system).
+    From the job's keep_as; the job ID only if the server sent none.
+    """
+    name = str(((job or {}).get("keep_as") or {}).get("name") or "")
+    stem = re.sub(r"\.v\d+$", "", name)
+    return stem if stem and _SAFE_PART.match(stem) else str((job or {}).get("job_id") or "recording")
+
+
 class Job:
     def __init__(self, server: Server, job: Dict[str, Any], role: str, command,
                  work: Path, box: Optional[X25519PrivateKey],
@@ -390,6 +407,7 @@ class Job:
         self.keep = keep if role == "lab" else None
         self.keep_base = self.keep.place(job.get("keep_as")) if self.keep else None
         self.id, self.ticket = job["job_id"], job["ticket"]
+        self.name = archive_name(job)
         self.dir = Path(tempfile.mkdtemp(prefix=f"{self.id}_", dir=work))
         self.done = threading.Event()
 
@@ -423,7 +441,9 @@ class Job:
         out = self.dir / "out"
         out.mkdir()
         argv = _split(self.command) + list(args) + ["--out", str(out)]
-        finished = subprocess.run(argv, cwd=self.dir, timeout=COMMAND_TIMEOUT,
+        env = {**os.environ, "AIMS_ARCHIVE_NAME": self.name,
+               "AIMS_ARCHIVE_FOLDER": str((self.job.get("keep_as") or {}).get("folder") or "")}
+        finished = subprocess.run(argv, cwd=self.dir, timeout=COMMAND_TIMEOUT, env=env,
                                   capture_output=True, text=True)
         if finished.returncode != 0:
             raise RuntimeError(f"command exited {finished.returncode}: "
@@ -442,7 +462,7 @@ class Job:
         self.server.call("POST", f"/jobs/{self.id}/results/{kind}", payload)
 
     def _lab(self) -> None:
-        wav = self.dir / "audio.wav"
+        wav = self.dir / f"{self.name}.wav"          # the archive name, never a job ID
         response = self.server.call("GET", f"/jobs/{self.id}/audio", stream=True,
                                     headers={"X-Pipeline-Ticket": self.ticket}, timeout=600)
         digest = hashlib.sha256()
@@ -573,9 +593,11 @@ class Deliverer:
         if missing:
             raise RuntimeError(f"not ready yet: no {', '.join(missing)}")
         base, stem, name = self.place(inputs.get("keep_as"))
+        def named(body: Any) -> Any:          # the archive name inside every file too
+            return {"file_stem": stem, **body} if isinstance(body, dict) else body
         files = [(f"{stem}.json", inputs["original"]),
-                 (f"{name}.transcript.json", inputs["transcript"]),
-                 (f"{name}.ner.json", inputs["ner"])]
+                 (f"{name}.transcript.json", named(inputs["transcript"])),
+                 (f"{name}.ner.json", named(inputs["ner"]))]
         for file_name, body in files:
             self._write(base / file_name, body)
         log.info("Delivered %s", name)
