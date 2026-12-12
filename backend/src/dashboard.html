@@ -130,6 +130,10 @@
         <div class="head wrap"><h3 id="recTitle">Recordings</h3>
           <label class="field"><span>Doctor</span> <select id="recDoctor"><option value="">All doctors</option></select></label>
           <label class="field"><span>Shift</span> <select id="recShift" title="By the clinic's clock when the recording started: morning before 14:30, evening from 14:30"><option value="">Both shifts</option><option value="morning">Morning (before 14:30)</option><option value="evening">Evening (from 14:30)</option></select></label>
+          <!-- 12 Dec 2026: heard to the end by you, and the content rating (admins and researchers) -->
+          <label class="field" id="recReviewField" hidden><span>Review</span> <select id="recReview" title="Heard to the end by you, or the content rating">
+            <option value="">All</option><option value="unheard">Not heard by me</option><option value="heard">Heard by me</option>
+            <option value="good">Good content</option><option value="mediocre">Mediocre content</option><option value="bad">Bad content</option><option value="unrated">Not rated</option></select></label>
           <label class="field"><span>Patient or visit ID</span> <input type="search" id="recFind" placeholder="e.g. P0012345 or VIS-1001" autocomplete="off" spellcheck="false"></label>
           <span class="hint" id="recHint"></span></div>
         <div class="chips small bar" id="stateFilters" role="group" aria-label="Filter recordings by state"></div>
@@ -636,6 +640,8 @@
 </dialog>
 
 <div id="tip" role="tooltip"></div>
+<!-- 12 Dec 2026: the content rating's three choices, on hover or tap -->
+<div id="rateMenu" role="menu" aria-label="Content rating" hidden></div>
 
 <script src="/api/v2/dashboard/static/dashboard.js"></script>
 <script src="/api/v2/dashboard/static/insights.js"></script>

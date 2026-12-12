@@ -915,3 +915,33 @@ a.soundlink.graph:hover, a.soundlink.graph:focus-visible { text-decoration: unde
 }
 @media (max-width: 640px) { .ac-text { display: none; } }
 @media (prefers-reduced-motion: reduce) { .auditcard { transition: none; } .auditcard:hover { transform: none; } }
+
+/* 12 Dec 2026: a recording heard to the end - its patient ID in purple with a
+   tick, never the row's background (green is "playing now") - and the content
+   rating: a small chip, the three choices on hover or tap. */
+:root { --heard: #6d28d9; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --heard: #b69cff; } }
+:root[data-theme="dark"] { --heard: #b69cff; }
+.pid.heard { color: var(--heard); font-weight: 600; }
+.pid.heard::after { content: " \2713"; }
+.heardpct { display: block; font-size: 11px; color: var(--muted); }
+.heardpct.done { color: var(--heard); }
+.rate { border: 1px dashed var(--line); background: transparent; color: var(--muted);
+  border-radius: 999px; padding: 2px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+.rate:hover, .rate:focus-visible { border-color: var(--muted); color: var(--ink-2); }
+.rate.good, .rate.mediocre, .rate.bad { border: 0; font-weight: 600; }
+.rate.good { background: var(--good-bg); color: var(--good-ink); }
+.rate.mediocre { background: var(--warn-bg); color: var(--warn-ink); }
+.rate.bad { background: var(--bad-bg); color: var(--bad-ink); }
+.rate.readonly { cursor: default; }
+#rateMenu { position: fixed; z-index: 55; background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--radius-s); box-shadow: 0 6px 20px rgba(16, 24, 40, .14); padding: 4px; min-width: 230px; }
+#rateMenu[hidden] { display: none; }
+#rateMenu button { display: flex; width: 100%; align-items: center; gap: 8px; border: 0; background: none;
+  color: var(--ink); font: inherit; font-size: 13px; padding: 6px 8px; border-radius: 6px; cursor: pointer; text-align: left; }
+#rateMenu button:hover, #rateMenu button:focus-visible { background: var(--surface-2); }
+#rateMenu button[aria-pressed="true"] { outline: 1px solid var(--line); }
+#rateMenu .rate { pointer-events: none; min-width: 74px; text-align: center; }
+#rateMenu .why { color: var(--muted); font-size: 12px; }
+#rateMenu .clear { color: var(--muted); font-size: 12px; justify-content: center; }
+#rateMenu .who { color: var(--muted); font-size: 11px; padding: 4px 8px 2px; border-top: 1px solid var(--line); margin-top: 2px; }
