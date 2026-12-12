@@ -104,7 +104,7 @@ def test_a_metrics_job_posts_its_metrics(tmp_path):
 
 STEM = "0a1b2c3d-1111-4222-8333-444455556666_258-4_AALO_KARAIL_visit-1a2b3c4d_101502_102233_20261205"
 DELIVERY = {"job_id": "cmp_x", "rec": "rec_x",
-            "original": {"visit": {"doctor_id": "258-4"}, "prescription": {"items": []}},
+            "original": {"visit": {"doctor_id": "258-4"}, "prescription": {"items": [{"drug": "Tab. Napa 500 mg"}]}},
             "transcript": {"language": "bn", "text": "জ্বর"},
             "ner": {"entities": [{"type": "symptom", "text": "জ্বর"}]},
             "keep_as": {"folder": "AALO_KARAIL/258-4/2026-12-05/0a1b2c3d-1111-4222-8333-444455556666_"
@@ -629,3 +629,33 @@ def test_delivered_transcript_and_ner_carry_the_archive_name(tmp_path):
     for suffix in (".v1.transcript.json", ".v1.ner.json"):
         body = json.loads((folder / (STEM + suffix)).read_text(encoding="utf-8"))
         assert body["file_stem"] == STEM
+
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"ner": {"entities": []}}, "empty NER (0 entities)"),
+    ({"transcript": {"language": "bn", "text": "  "}}, "empty transcript"),
+    ({"original": {"visit": {}, "prescription": None}}, "no prescription with medicines or diagnoses in CMED"),
+    ({"original": {"visit": {}, "prescription": {"items": [], "diagnoses": []}}},
+     "no prescription with medicines or diagnoses in CMED"),
+])
+def test_incomplete_consultations_are_withheld_not_delivered(tmp_path, change, reason):
+    """13 Dec 2026, the owner: the audit gets only consultations whose prescription,
+    transcript and NER all have content; the rest is withheld with its reason."""
+    full = {**DELIVERY, "original": {"visit": {}, "prescription": {"items": [{"drug": "Napa"}]}}}
+    inbox, work = Path(tempfile.mkdtemp(prefix="in")), tmp_path / "work"
+    work.mkdir()
+    server = FakeServer(inputs={**full, **change})
+    agent.Job(server, a_job(job_id="cmp_" + "9" * 32), "metrics", agent.Deliverer(inbox), work, None).run()
+    assert not [p for p in inbox.rglob("*") if p.is_file()]
+    receipt = [c for c in server.calls if c[1].endswith("/results/metrics")][0][2]
+    assert receipt["data"]["details"] == {"withheld": reason}
+
+
+def test_a_complete_consultation_is_still_delivered(tmp_path):
+    full = {**DELIVERY, "original": {"visit": {}, "prescription": {"diagnoses": ["Fever"]}}}
+    inbox, work = Path(tempfile.mkdtemp(prefix="in")), tmp_path / "work"
+    work.mkdir()
+    agent.Job(FakeServer(inputs=full), a_job(job_id="cmp_" + "8" * 32), "metrics",
+              agent.Deliverer(inbox), work, None).run()
+    assert len([p for p in inbox.rglob("*") if p.is_file()]) == 3
