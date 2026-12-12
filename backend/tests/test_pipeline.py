@@ -659,3 +659,36 @@ async def test_no_compare_job_waits_while_no_metrics_machine_is_enrolled(world):
     async with world.dbs.rec.acquire() as conn:
         assert await conn.fetchval("SELECT count(*) FROM pipeline_jobs WHERE kind = 'compare' "
                                    "AND copy_object_key = $1", lab_run) == 1
+
+
+
+async def test_an_empty_ner_for_a_spoken_transcript_is_refused_and_rerun_cleanly(world):
+    """13 Dec 2026, the owner: a blank NER is not stored; the lab gets NER_EMPTY and
+    runs it again, and the new run can post a different transcript without a conflict."""
+    lab = await world.enrol("lab")
+    sid, key, job = await _claimed(world, lab)
+    path = f"/jobs/{job['job_id']}/results"
+    assert (await lab.call("POST", f"{path}/transcript", _result(job, TRANSCRIPT))).status_code == 200
+    empty = await lab.call("POST", f"{path}/ner", _result(job, {"entities": []}))
+    assert empty.status_code == 422 and empty.json()["code"] == "NER_EMPTY", empty.text
+    async with world.dbs.rec.acquire() as conn:
+        kept = await conn.fetchval("SELECT count(*) FROM pipeline_results WHERE job_id = $1",
+                                   job["job_id"])
+        state = await conn.fetchval("SELECT state FROM pipeline_jobs WHERE job_id = $1", job["job_id"])
+    assert kept == 0 and state == "leased"          # nothing stored; still the lab's to finish
+    again = {**TRANSCRIPT, "text": TRANSCRIPT["text"] + " (দ্বিতীয়বার)"}
+    assert (await lab.call("POST", f"{path}/transcript", _result(job, again))).status_code == 200
+    assert (await lab.call("POST", f"{path}/ner", _result(job, NER))).status_code == 200
+    async with world.dbs.rec.acquire() as conn:
+        assert await conn.fetchval("SELECT state FROM pipeline_jobs WHERE job_id = $1",
+                                   job["job_id"]) == "done"
+
+
+async def test_a_silent_recording_keeps_its_empty_ner(world):
+    lab = await world.enrol("lab")
+    sid, key, job = await _claimed(world, lab)
+    path = f"/jobs/{job['job_id']}/results"
+    silent = {"language": "bn", "text": "", "segments": []}
+    assert (await lab.call("POST", f"{path}/transcript", _result(job, silent))).status_code == 200
+    empty = await lab.call("POST", f"{path}/ner", _result(job, {"entities": []}))
+    assert empty.status_code == 200, empty.text

@@ -657,6 +657,42 @@ class ResultEnvelope(BaseModel):
     data: Dict[str, Any]
 
 
+async def _refuse_empty_ner(job: Dict[str, Any], machine: Dict[str, Any]):
+    """
+    13 Dec 2026, the owner: an NER with no entities for a transcript that has text
+    is not stored. The lab gets 422 with code NER_EMPTY and runs it again: its agent
+    reports the job failed, so the job comes back to it (after 5 min, 30 min, 2 h).
+    The job's transcript is dropped too, so the new run can post its own pair
+    without a "different transcript" conflict. An empty transcript (a silent
+    recording) keeps its empty NER: running it again would find nothing either.
+    None means: not refused, store it as usual.
+    """
+    import security
+    async with _repo()._acquire() as conn:
+        async with conn.transaction():
+            locked = await conn.fetchrow("SELECT * FROM pipeline_jobs WHERE job_id = $1 "
+                                         "FOR UPDATE", job["job_id"])
+            stored = {r["kind"]: r["body"] for r in await conn.fetch(
+                "SELECT kind, body FROM pipeline_results WHERE job_id = $1", job["job_id"])}
+            if "ner" in stored or "transcript" not in stored:
+                return None                   # the usual answers: already accepted / post the transcript first
+            transcript = stored["transcript"]
+            transcript = json.loads(transcript) if isinstance(transcript, str) else transcript
+            if not str((transcript or {}).get("text") or "").strip():
+                return None                   # a silent recording: an empty NER is right
+            _holds(dict(locked), machine)
+            await conn.execute("DELETE FROM pipeline_results WHERE job_id = $1 "
+                               "AND kind = 'transcript'", job["job_id"])
+    await _repo().audit(event_type="pipeline.ner_refused_empty", actor_type="device",
+                        actor_id=machine["name"], session_id=job["session_id"],
+                        detail={"job": job["job_id"]})
+    return security.problem(
+        422, "NER_EMPTY",
+        "The NER has no entities although the transcript has text, so neither was kept. "
+        "Run the NER again: report this job failed and it comes back to you; post the "
+        "transcript and the NER again.")
+
+
 @router.post("/jobs/{job_id}/results/{kind}")
 async def post_result(job_id: str, kind: str, request: Request,
                       machine=Depends(require_machine)):
@@ -679,6 +715,10 @@ async def post_result(job_id: str, kind: str, request: Request,
     if job_kind == "lab" and envelope.audio_sha256 != bytes(job["audio_sha256"]).hex():
         raise HTTPException(status_code=409, detail="the audio this machine processed is "
                                                     "not the archived recording")
+    if kind == "ner" and not data.entities:
+        refused = await _refuse_empty_ner(job, machine)
+        if refused is not None:
+            return refused
     body = data.model_dump(mode="json", exclude_none=True)
     canonical = json.dumps(body, sort_keys=True, ensure_ascii=False,
                            separators=(",", ":")).encode("utf-8")
