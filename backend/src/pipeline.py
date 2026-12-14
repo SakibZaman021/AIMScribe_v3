@@ -350,6 +350,13 @@ async def sweep(force: bool = False) -> Dict[str, int]:
                        next_try_at = now(), last_error = 'lease ran out'
                  WHERE state = 'leased' AND lease_until < now()
             """, MAX_ATTEMPTS)).split()[-1])
+            # 14 Dec 2026: a review that never sent results goes back to the queue
+            counts["returned"] += int((await conn.execute("""
+                UPDATE pipeline_jobs
+                   SET state = 'ready', machine_id = NULL, updated_at = now(),
+                       next_try_at = now(), last_error = 'review ran out'
+                 WHERE state = 'review' AND updated_at < now() - make_interval(days => $1)
+            """, REVIEW_DAYS)).split()[-1])
             candidates = await conn.fetch("""
                 SELECT c.session_id, c.object_key, c.version, c.plain_sha256
                   FROM cloud_copies c JOIN sessions s ON s.session_id = c.session_id
@@ -440,8 +447,10 @@ async def _job_for(job_id: str, machine: Dict[str, Any], *, kind: str) -> Dict[s
     return dict(job)
 
 
-def _holds(job: Dict[str, Any], machine: Dict[str, Any]) -> None:
-    if job["state"] != "leased" or job["machine_id"] != machine["machine_id"]:
+def _holds(job: Dict[str, Any], machine: Dict[str, Any], *, review: bool = False) -> None:
+    """The machine holds the job: leased to it, or (review=True) waiting for its review."""
+    states = ("leased", "review") if review else ("leased",)
+    if job["state"] not in states or job["machine_id"] != machine["machine_id"]:
         raise HTTPException(status_code=409, detail="this machine does not hold the job "
                                                     "(its lease ran out or it was not claimed)")
 
@@ -680,7 +689,7 @@ async def _refuse_empty_ner(job: Dict[str, Any], machine: Dict[str, Any]):
             transcript = json.loads(transcript) if isinstance(transcript, str) else transcript
             if not str((transcript or {}).get("text") or "").strip():
                 return None                   # a silent recording: an empty NER is right
-            _holds(dict(locked), machine)
+            _holds(dict(locked), machine, review=True)
             await conn.execute("DELETE FROM pipeline_results WHERE job_id = $1 "
                                "AND kind = 'transcript'", job["job_id"])
     await _repo().audit(event_type="pipeline.ner_refused_empty", actor_type="device",
@@ -706,6 +715,10 @@ async def post_result(job_id: str, kind: str, request: Request,
         envelope = ResultEnvelope.model_validate_json(raw)
         data = DATA_MODELS[kind].model_validate(envelope.data)
     except ValidationError as exc:
+        # 14 Dec 2026: which field failed, kept in the log (the reply already says it)
+        logger.warning("Pipeline %s result for %s refused: %s", kind, job_id,
+                       "; ".join(f"{'.'.join(str(x) for x in e.get('loc', ()))}: {e.get('msg')}"
+                                 for e in exc.errors()[:5]))
         raise HTTPException(status_code=422, detail=f"not the agreed {kind} format: "
                                                     f"{exc.errors()[:3]}")
     job_kind = "compare" if kind == "metrics" else "lab"
@@ -734,7 +747,7 @@ async def post_result(job_id: str, kind: str, request: Request,
                     return {"status": "already accepted", "job_id": job_id, "kind": kind}
                 raise HTTPException(status_code=409, detail=f"a different {kind} was "
                                                             f"already accepted for this job")
-            _holds(dict(locked), machine)
+            _holds(dict(locked), machine, review=True)
             if kind == "ner" and not await conn.fetchval(
                     "SELECT 1 FROM pipeline_results WHERE job_id = $1 AND kind = "
                     "'transcript'", job_id):
@@ -764,11 +777,58 @@ class FailBody(TicketBody):
     reason: str = Field(..., min_length=1, max_length=500)
 
 
+class ReviewBody(BaseModel):
+    ticket: str = Field(..., max_length=4096)
+    reason: Optional[str] = Field(None, max_length=200)
+
+
+REVIEW_DAYS = 14             # a review with no result by then: the job goes back to the queue
+
+
+@router.post("/jobs/{job_id}/review")
+async def review_job(job_id: str, body: ReviewBody, machine=Depends(require_machine)):
+    """
+    14 Dec 2026: the lab has processed this job and waits for its own approval
+    before sending the results. The job stays reserved for this machine: it is
+    not offered again, not counted as a failure and never parked. Post the
+    results when approved (with a ticket from /jobs/{id}/ticket if this one has
+    run out), or hand it back with /fail if the review rejects it. After
+    REVIEW_DAYS without results it goes back to the queue.
+    """
+    _role(machine, "lab")
+    job = await _job_for(job_id, machine, kind="lab")
+    check_ticket(body.ticket, job, machine, STEPS["lab"][0])
+    _holds(job, machine)
+    note = "waiting for the lab's review" + (f": {body.reason}" if body.reason else "")
+    async with _repo()._acquire() as conn:
+        row = await conn.fetchrow("""
+            UPDATE pipeline_jobs SET state = 'review', lease_until = NULL,
+                   attempts = GREATEST(attempts - 1, 0), last_error = $2, updated_at = now()
+             WHERE job_id = $1 RETURNING *
+        """, job_id, note[:480])
+    await _repo().audit(event_type="pipeline.review_waiting", actor_type="device",
+                        actor_id=machine["name"], session_id=job["session_id"],
+                        detail={"job": job_id})
+    return {"job_id": job_id, "state": "review", "ticket": issue_ticket(dict(row), machine),
+            "keep_as": keep_as(dict(row))}
+
+
+@router.post("/jobs/{job_id}/ticket")
+async def fresh_ticket(job_id: str, machine=Depends(require_machine)):
+    """A new ticket for a job waiting for this machine's review (tickets last 24 h)."""
+    _role(machine, "lab")
+    job = await _job_for(job_id, machine, kind="lab")
+    if job["state"] != "review" or job["machine_id"] != machine["machine_id"]:
+        raise HTTPException(status_code=409, detail="this job is not waiting for this "
+                                                    "machine's review")
+    return {"job_id": job_id, "ticket": issue_ticket(job, machine), "keep_as": keep_as(job)}
+
+
 @router.post("/jobs/{job_id}/fail")
 async def fail_job(job_id: str, body: FailBody, machine=Depends(require_machine)):
     job = await _job_for(job_id, machine, kind=ROLE_KIND[machine["role"]])
     check_ticket(body.ticket, job, machine, STEPS[job["kind"]][0])
-    _holds(job, machine)
+    _holds(job, machine, review=True)
     attempts = job["attempts"]
     parked = attempts >= MAX_ATTEMPTS
     wait = BACKOFF_SECONDS[min(attempts, len(BACKOFF_SECONDS)) - 1] if attempts else 0
