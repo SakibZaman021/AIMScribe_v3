@@ -446,9 +446,15 @@ dialog::backdrop { background: rgba(8, 10, 12, .55); }
 .labcard { border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; display: grid; gap: 10px; }
 .labcard .lc-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .labcard h4 { margin: 0; font-size: 14.5px; font-weight: 650; }
-.labcard .nums { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+/* 15 Dec 2026: four across only when the card is wide enough for its longest
+   label ("transcribed today"); otherwise two by two - never overlapping, never 3 + 1. */
+.labcard { container-type: inline-size; }
+.labcard .nums { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; }
+@container (min-width: 380px) { .labcard .nums { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+.labcard .nums > div { min-width: 0; }
 .labcard .nums b { display: block; font-size: 22px; font-weight: 650; line-height: 1.1; font-variant-numeric: tabular-nums; }
-.labcard .nums small { color: var(--muted); font-size: 11.5px; }
+.labcard .nums small { display: block; color: var(--muted); font-size: 11.5px; line-height: 1.3;
+  margin-top: 2px; overflow-wrap: break-word; }
 .labcard .nums .good b { color: var(--good-ink); }
 .labcard .nums .warn b { color: var(--warn-ink); }
 .labcard .nums .bad b { color: var(--bad-ink); }
