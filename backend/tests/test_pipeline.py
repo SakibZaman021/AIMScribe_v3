@@ -692,3 +692,44 @@ async def test_a_silent_recording_keeps_its_empty_ner(world):
     assert (await lab.call("POST", f"{path}/transcript", _result(job, silent))).status_code == 200
     empty = await lab.call("POST", f"{path}/ner", _result(job, {"entities": []}))
     assert empty.status_code == 200, empty.text
+
+
+
+async def test_a_job_waiting_for_the_labs_review_is_kept_for_it_and_accepts_results(world):
+    """14 Dec 2026: the lab approves results by hand. While it waits, the job is
+    reserved for it (not offered again, not counted, never parked); when approved,
+    the results are accepted with a fresh ticket."""
+    lab, other = await world.enrol("lab"), await world.enrol("lab")
+    sid, key, job = await _claimed(world, lab)
+    path = f"/jobs/{job['job_id']}"
+    review = await lab.call("POST", f"{path}/review", {"ticket": job["ticket"], "reason": "PreviouslyHeld"})
+    assert review.status_code == 200, review.text
+    assert review.json()["state"] == "review" and review.json()["ticket"]
+    async with world.dbs.rec.acquire() as conn:
+        row = await conn.fetchrow("SELECT state, attempts, machine_id FROM pipeline_jobs WHERE job_id = $1",
+                                  job["job_id"])
+    assert row["state"] == "review" and row["attempts"] == 0 and str(row["machine_id"]) == lab.id
+    await pipeline.sweep(force=True)
+    for m in (lab, other):                                  # never offered again
+        offered = (await m.call("POST", "/claim", {"max": 4, "wait": 0})).json()["jobs"]
+        assert job["job_id"] not in [j["job_id"] for j in offered]
+    assert (await other.call("POST", f"{path}/ticket")).status_code == 409
+    fresh = await lab.call("POST", f"{path}/ticket")
+    assert fresh.status_code == 200, fresh.text
+    ticket = fresh.json()["ticket"]
+    assert (await lab.call("POST", f"{path}/results/transcript",
+                           _result(job, TRANSCRIPT, ticket=ticket))).status_code == 200
+    assert (await lab.call("POST", f"{path}/results/ner",
+                           _result(job, NER, ticket=ticket))).status_code == 200
+    async with world.dbs.rec.acquire() as conn:
+        assert await conn.fetchval("SELECT state FROM pipeline_jobs WHERE job_id = $1",
+                                   job["job_id"]) == "done"
+
+
+async def test_a_rejected_review_can_be_handed_back(world):
+    lab = await world.enrol("lab")
+    sid, key, job = await _claimed(world, lab)
+    path = f"/jobs/{job['job_id']}"
+    ticket = (await lab.call("POST", f"{path}/review", {"ticket": job["ticket"]})).json()["ticket"]
+    back = await lab.call("POST", f"{path}/fail", {"ticket": ticket, "reason": "ReviewFindings"})
+    assert back.status_code == 200 and back.json()["state"] == "ready", back.text
