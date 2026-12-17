@@ -88,6 +88,11 @@ LEASE = timedelta(minutes=30)
 BACKOFF_SECONDS = (300, 1800, 7200)          # after the 1st, 2nd and 3rd failure
 MAX_ATTEMPTS = 4                             # then parked for a person
 SWEEP_EVERY = 30.0
+# 17 Dec 2026, the owner: the lab gets a recording only when it has sound (speech
+# grade A-D; E is no sound) and lasts more than 2 minutes. The rest is 'skipped'.
+LAB_GRADES = ("A", "B", "C", "D")
+LAB_MIN_SECONDS = 120
+SOUND_MAP_WAIT = timedelta(hours=6)           # no sound map by then: sent all the same
 STEPS = {"lab": ("transcript", "ner"), "compare": ("metrics",)}
 ROLE_KIND = {"lab": "lab", "metrics": "compare"}
 LIMITS = {"transcript": 2_000_000, "ner": 1_000_000, "metrics": 256_000}
@@ -342,6 +347,13 @@ async def sweep(force: bool = False) -> Dict[str, int]:
         _last_sweep = time.monotonic()
         repo = _repo()
         counts = {"returned": 0, "queued": 0, "compare": 0}
+        global _rule_applied
+        if not _rule_applied:
+            _rule_applied = True
+            try:
+                await apply_lab_rule_to_waiting()
+            except Exception as exc:                # never stops the sweep
+                logger.warning("Could not apply the lab rule to waiting jobs: %s", exc)
         async with repo._acquire() as conn:
             counts["returned"] = int((await conn.execute("""
                 UPDATE pipeline_jobs
@@ -358,7 +370,7 @@ async def sweep(force: bool = False) -> Dict[str, int]:
                  WHERE state = 'review' AND updated_at < now() - make_interval(days => $1)
             """, REVIEW_DAYS)).split()[-1])
             candidates = await conn.fetch("""
-                SELECT c.session_id, c.object_key, c.version, c.plain_sha256
+                SELECT c.session_id, c.object_key, c.version, c.plain_sha256, c.uploaded_at
                   FROM cloud_copies c JOIN sessions s ON s.session_id = c.session_id
                  WHERE c.kind = 'audio' AND c.plain_sha256 IS NOT NULL
                    AND s.confirmation = 'confirmed'
@@ -394,6 +406,9 @@ async def sweep(force: bool = False) -> Dict[str, int]:
                     newest[stem] = c["version"]
             parts = {p.get("file_stem"): p for p in await repo.parts_for(session_id)}
             session = await repo.get_session(session_id)
+            async with repo._acquire() as conn:
+                track = await conn.fetchval("SELECT track FROM sound_maps WHERE session_id = $1",
+                                            session_id)
             for row in rows:
                 stem = _stem(row["object_key"])
                 if row["version"] < newest.get(stem, 0):
@@ -401,6 +416,10 @@ async def sweep(force: bool = False) -> Dict[str, int]:
                 part = parts.get(stem)
                 part_no = part["part_no"] if part else None
                 size = (part or session or {}).get("archive_bytes")
+                skip = lab_skip_reason(recording_seconds(session, part),
+                                       bytes(track) if track else None, row.get("uploaded_at"))
+                if skip == "wait":
+                    continue                     # its length or sound map is not known yet
                 async with repo._acquire() as conn:
                     rec = await conn.fetchval("""
                         SELECT rec FROM pipeline_jobs WHERE session_id = $1
@@ -408,11 +427,13 @@ async def sweep(force: bool = False) -> Dict[str, int]:
                     """, session_id, part_no) or f"rec_{uuid.uuid4().hex}"
                     inserted = await conn.fetchval("""
                         INSERT INTO pipeline_jobs (job_id, kind, rec, session_id, part_no,
-                                                   copy_object_key, audio_sha256, audio_bytes)
-                        VALUES ($1, 'lab', $2, $3, $4, $5, $6, $7)
+                                                   copy_object_key, audio_sha256, audio_bytes,
+                                                   state, last_error)
+                        VALUES ($1, 'lab', $2, $3, $4, $5, $6, $7, $8, $9)
                         ON CONFLICT DO NOTHING RETURNING 1
                     """, f"lab_{uuid.uuid4().hex}", rec, session_id, part_no,
-                        row["object_key"], bytes(row["plain_sha256"]), size)
+                        row["object_key"], bytes(row["plain_sha256"]), size,
+                        "skipped" if skip else "ready", skip)
                 counts["queued"] += 1 if inserted else 0
         async with repo._acquire() as conn:
             counts["compare"] = int((await conn.execute("""
@@ -445,6 +466,79 @@ async def _job_for(job_id: str, machine: Dict[str, Any], *, kind: str) -> Dict[s
     if job is None or job["kind"] != kind:
         raise HTTPException(status_code=404, detail="no such job")
     return dict(job)
+
+
+def recording_seconds(session: Optional[Dict[str, Any]],
+                      part: Optional[Dict[str, Any]]) -> Optional[float]:
+    """How long the copy the lab would get lasts: the part, or the whole recording."""
+    total = (session or {}).get("total_duration_seconds")
+    total = float(total) if total is not None else None
+    if part is None:
+        return total
+    start = float(part.get("start_seconds") or 0)
+    end = part.get("end_seconds")
+    if end is not None:
+        return float(end) - start
+    return total - start if total is not None else None
+
+
+def lab_skip_reason(seconds: Optional[float], track: Optional[bytes],
+                    uploaded_at: Optional[datetime] = None) -> Optional[str]:
+    """
+    The owner's rule (17 Dec 2026): None = send it to the lab; "wait" = not known
+    yet (no length, or no sound map yet); otherwise why it is not sent.
+    """
+    if seconds is None:
+        return "wait"
+    if seconds <= LAB_MIN_SECONDS:
+        return "not sent to the lab: 2 minutes or shorter"
+    import usability
+    speech = usability.speech(track) if track else None
+    if speech is None:
+        young = uploaded_at is None or uploaded_at > datetime.now(timezone.utc) - SOUND_MAP_WAIT
+        return "wait" if young else None
+    if speech["grade"] not in LAB_GRADES:
+        return f"not sent to the lab: grade {speech['grade']} (no sound)"
+    return None
+
+
+async def apply_lab_rule_to_waiting() -> Dict[str, int]:
+    """
+    The same rule for lab jobs made before it (waiting, held or failed, not yet
+    worked): those that would not be sent now are skipped. Once per process.
+    """
+    repo = _repo()
+    async with repo._acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT j.job_id, s.total_duration_seconds, p.start_seconds, p.end_seconds,
+                   (j.part_no IS NOT NULL) AS is_part, m.track
+              FROM pipeline_jobs j JOIN sessions s ON s.session_id = j.session_id
+              LEFT JOIN consultation_parts p ON p.session_id = j.session_id
+                                            AND p.part_no = j.part_no
+              LEFT JOIN sound_maps m ON m.session_id = j.session_id
+             WHERE j.kind = 'lab' AND j.state IN ('ready', 'parked')
+        """)
+        skipped: Dict[str, int] = {}
+        for r in rows:
+            part = ({"start_seconds": r["start_seconds"], "end_seconds": r["end_seconds"]}
+                    if r["is_part"] else None)
+            reason = lab_skip_reason(recording_seconds(
+                {"total_duration_seconds": r["total_duration_seconds"]}, part),
+                bytes(r["track"]) if r["track"] else None)
+            if reason in (None, "wait"):
+                continue
+            await conn.execute("""
+                UPDATE pipeline_jobs SET state = 'skipped', last_error = $2,
+                       machine_id = NULL, lease_until = NULL, updated_at = now()
+                 WHERE job_id = $1 AND state IN ('ready', 'parked')
+            """, r["job_id"], reason)
+            skipped[reason] = skipped.get(reason, 0) + 1
+    if skipped:
+        logger.info("Lab rule applied to waiting jobs: %s", skipped)
+    return skipped
+
+
+_rule_applied = False
 
 
 def _holds(job: Dict[str, Any], machine: Dict[str, Any], *, review: bool = False) -> None:

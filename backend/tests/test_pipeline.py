@@ -50,6 +50,9 @@ TRANSCRIPT = {"language": "bn", "text": "রোগীর জ্বর তিন 
               "segments": [{"start": 0.0, "end": 2.5, "text": "রোগীর জ্বর তিন দিন"}]}
 NER = {"entities": [{"type": "symptom", "text": "জ্বর", "start": 6, "end": 10}]}
 METRICS = {"scores": {"drug_recall": 0.8, "dose_match": 1.0}}
+# One byte a second (dBFS + 100): a -70 dBFS room and 9 minutes of -20 dBFS speech = grade A
+GOOD_TRACK = bytes([30]) * 60 + bytes([80]) * 540
+SILENT_TRACK = bytes([255]) * 600                   # no signal at all = grade E
 
 
 class Machine:
@@ -95,9 +98,12 @@ async def world(dbs, monkeypatch):
             by="tests"), _=None)
         return Machine(client, answer["machine_id"], key)
 
-    async def recording(confirmed=True):
+    async def recording(confirmed=True, seconds=600, track=None):
+        """A confirmed, archived recording; by default 10 minutes of clear speech
+        (17 Dec 2026: the lab gets only grade A-D recordings over 2 minutes)."""
         device = await enrolled_device(dbs.repo)
         sid = await a_session(dbs.repo, device)
+        track = GOOD_TRACK if track is None else track
         stem = f"P{uuid.uuid4().hex[:6]}_DR0042_HOSP003_101432_102847_20260913"
         key = f"HOSP003/DR0042/2026-09-13/{stem}_visit-x/{stem}.v1.wav.enc"
         async with dbs.rec.acquire() as conn:
@@ -109,6 +115,12 @@ async def world(dbs, monkeypatch):
                                           sha256, plain_sha256)
                 VALUES ($1, 'audio', $2, 1, 6000, $3, $4)
             """, sid, key, os.urandom(32), bytes.fromhex(AUDIO_SHA))
+            await conn.execute("UPDATE sessions SET total_duration_seconds = $2 WHERE session_id = $1",
+                               sid, seconds)
+            if track:
+                await conn.execute("INSERT INTO sound_maps (session_id, track, seconds) VALUES ($1, $2, $3) "
+                                   "ON CONFLICT (session_id) DO UPDATE SET track = EXCLUDED.track",
+                                   sid, track, len(track))
         return sid, key
 
     yield SimpleNamespace(client=client, enrol=enrol, recording=recording, dbs=dbs)
@@ -733,3 +745,45 @@ async def test_a_rejected_review_can_be_handed_back(world):
     ticket = (await lab.call("POST", f"{path}/review", {"ticket": job["ticket"]})).json()["ticket"]
     back = await lab.call("POST", f"{path}/fail", {"ticket": ticket, "reason": "ReviewFindings"})
     assert back.status_code == 200 and back.json()["state"] == "ready", back.text
+
+
+
+async def test_only_recordings_with_sound_over_two_minutes_go_to_the_lab(world):
+    """17 Dec 2026, the owner: grade A-D and more than 2 minutes go to the lab;
+    short or silent ones are skipped with the reason, and never offered."""
+    lab = await world.enrol("lab")
+    good, _ = await world.recording()
+    short, _ = await world.recording(seconds=110)
+    silent, _ = await world.recording(track=SILENT_TRACK)
+    await pipeline.sweep(force=True)
+    async with world.dbs.rec.acquire() as conn:
+        rows = {r["session_id"]: (r["state"], r["last_error"]) for r in await conn.fetch(
+            "SELECT session_id, state, last_error FROM pipeline_jobs WHERE kind = 'lab' "
+            "AND session_id = ANY($1)", [good, short, silent])}
+    assert rows[good] == ("ready", None)
+    assert rows[short] == ("skipped", "not sent to the lab: 2 minutes or shorter")
+    assert rows[silent] == ("skipped", "not sent to the lab: grade E (no sound)")
+    offered = (await lab.call("POST", "/claim", {"max": 16, "wait": 0})).json()["jobs"]
+    sessions = {j["rec"] for j in offered}
+    async with world.dbs.rec.acquire() as conn:
+        recs = {r["session_id"]: r["rec"] for r in await conn.fetch(
+            "SELECT session_id, rec FROM pipeline_jobs WHERE session_id = ANY($1)", [good, short, silent])}
+    assert recs[good] in sessions and recs[short] not in sessions and recs[silent] not in sessions
+
+
+async def test_a_recording_waits_for_its_sound_map(world):
+    sid, _ = await world.recording(track=b"")
+    await pipeline.sweep(force=True)
+    async with world.dbs.rec.acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM pipeline_jobs WHERE session_id = $1", sid) == 0
+
+
+async def test_the_rule_is_applied_once_to_jobs_already_waiting(world):
+    sid, _ = await world.recording()
+    await pipeline.sweep(force=True)
+    async with world.dbs.rec.acquire() as conn:          # became short after it was queued
+        await conn.execute("UPDATE sessions SET total_duration_seconds = 90 WHERE session_id = $1", sid)
+    skipped = await pipeline.apply_lab_rule_to_waiting()
+    assert skipped == {"not sent to the lab: 2 minutes or shorter": 1}
+    async with world.dbs.rec.acquire() as conn:
+        assert await conn.fetchval("SELECT state FROM pipeline_jobs WHERE session_id = $1", sid) == "skipped"

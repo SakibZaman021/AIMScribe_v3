@@ -226,6 +226,7 @@ WITH f AS (
                 WHEN r.job_id IS NULL THEN 'queued'
                 WHEN r.job_state = 'done' THEN 'finished'
                 WHEN r.job_state = 'parked' THEN 'failed'
+                WHEN r.job_state = 'skipped' THEN 'skipped'
                 WHEN r.job_state = 'leased' THEN 'at_lab'
                 WHEN r.last_error IN ($4, $5) THEN 'old'
                 ELSE 'waiting' END AS lab
