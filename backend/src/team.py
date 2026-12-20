@@ -2,17 +2,21 @@
 The hospital team: who adds the data collectors (30 Nov 2026).
 
 The owner (an admin) keeps every power. Until now the owner also added every
-one of the 22 data collectors by hand. A researcher looks after named
-hospitals (researcher_hospitals, 038), and now may, for those hospitals only:
+one of the 22 data collectors by hand, and moved them between hospitals.
 
-    * add a data collector, by Google account and hospital;
+20 Dec 2026 (the owner): researchers run the whole Data collectors page, at
+EVERY hospital, not only those they look after - collectors are shortlisted
+for good and move between hospitals, and every move fell to the owner. A
+researcher may now:
+
+    * add a data collector at any hospital, with their DC ID (and name, phone);
+    * move a data collector to another hospital;
     * take a data collector off;
-    * correct a collector's official name, lab ID and phone.
+    * correct a collector's official name, DC ID and phone.
 
-A researcher may never touch an admin, CMED staff, another researcher, or a
-collector of a hospital they do not look after. Every change is audited with
-who made it. The owner gets one short Telegram message for each change a
-researcher makes, so they are told without doing the work themselves.
+A researcher may still never touch an admin, CMED staff or another
+researcher. Every change is audited with who made it, and the owner gets one
+short Telegram message for each change a researcher makes.
 
 A collector is given a hospital, not a "place". Underneath, a hospital's
 collectors share a place (its shift times, 036): the hospital's own place, or
@@ -67,8 +71,8 @@ async def _lead(request: Request, x_admin_key: Optional[str]) -> Lead:
     if person.role == "admin":
         return Lead(person.email, "admin", None)
     if person.role == "researcher":
-        import watchers
-        return Lead(person.email, "researcher", set(await watchers.watched_hospitals(person.email)))
+        # 20 Dec 2026: every hospital (the owner's rule above).
+        return Lead(person.email, "researcher", None)
     raise HTTPException(status_code=403,
                         detail="only admins and researchers look after data collectors")
 
@@ -196,10 +200,11 @@ async def team(request: Request, x_admin_key: Optional[str] = Header(None)):
                              "name": (names.get(r["email"]) or {}).get("display_name")}
                             for r in watching if r["hospital_id"] == hid
                             and (names.get(r["email"]) or {}).get("role") == "researcher"]})
-    answer: Dict[str, Any] = {"role": lead.role, "hospitals": out}
+    answer: Dict[str, Any] = {"role": lead.role, "hospitals": out,
+                              # 20 Dec 2026: researchers place these too.
+                              "unplaced": [collector(p) for p in collectors
+                                           if not covers.get(p["place_id"])]}
     if lead.role == "admin":
-        answer["unplaced"] = [collector(p) for p in collectors
-                              if not covers.get(p["place_id"])]
         answer["added_by_count"] = {}
         for p in collectors:
             answer["added_by_count"][p["added_by"] or ""] = \
@@ -211,6 +216,15 @@ async def team(request: Request, x_admin_key: Optional[str] = Header(None)):
 
 class AddRequest(BaseModel):
     email: str = Field(..., min_length=5, max_length=254, pattern=EMAIL)
+    hospital_id: str = Field(..., min_length=1, max_length=64)
+    # 20 Dec 2026: the DC ID (and name, phone) come with the collector.
+    collector_code: Optional[str] = Field(None, max_length=60)
+    official_name: Optional[str] = Field(None, max_length=200)
+    phone: Optional[str] = Field(None, max_length=40)
+
+
+class MoveRequest(BaseModel):
+    email: str = Field(..., min_length=5, max_length=254)
     hospital_id: str = Field(..., min_length=1, max_length=64)
 
 
@@ -281,6 +295,18 @@ async def add_collector(body: AddRequest, request: Request,
                     status_code=403,
                     detail=f"{email} is already a data collector at {', '.join(moved_from)}; "
                            "ask the owner or that hospital's researcher")
+        if body.collector_code and body.collector_code.strip():
+            import watchers
+            try:
+                code = watchers.clean_code(body.collector_code)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
+            holder = await conn.fetchval(
+                "SELECT email FROM portal_people WHERE removed_at IS NULL AND email <> $1 "
+                "AND upper(collector_code) = upper($2)", email, code)
+            if holder:
+                raise HTTPException(status_code=409,
+                                    detail=f"DC ID {code} already belongs to {holder}")
         place = await place_for_hospital(conn, hospital_id, lead.email)
         await conn.execute("""
             INSERT INTO portal_people (email, role, added_by, place_id)
@@ -294,21 +320,63 @@ async def add_collector(body: AddRequest, request: Request,
                           AND upper(o.collector_code) = upper(portal_people.collector_code))
                        THEN NULL ELSE portal_people.collector_code END
         """, email, lead.email, place["place_id"])
+        details = None
+        if any(v is not None and str(v).strip() for v in
+               (body.collector_code, body.official_name, body.phone)):
+            import watchers
+            details = await watchers.save_details(
+                conn, email,
+                body.official_name if body.official_name and body.official_name.strip() else None,
+                body.collector_code if body.collector_code and body.collector_code.strip() else None,
+                body.phone if body.phone and body.phone.strip() else None)
         hospital = await _hospital_name(conn, hospital_id)
     await portal._audit("portal.person_added", lead.email, {
         "email": email, "role": "collector", "place_id": place["place_id"],
         "hospital_id": hospital_id, "by_role": lead.role, "via": "team",
-        "moved_from": moved_from or None})
+        "moved_from": moved_from or None,
+        "id": (details or {}).get("collector_code")})
     invited, invite_error = await portal._invite(email, "collector", lead.email, hospital)
     if lead.role != "admin":
         await tell_owner(f"\U0001F465 {lead.email} added data collector {email} at {hospital}"
                          + (f" (moved from {', '.join(moved_from)})" if moved_from else ""))
     answer = {"status": "added", "email": email, "hospital_id": hospital_id,
               "place_id": place["place_id"], "invited": invited,
-              "link": portal._base() + "/dashboard"}
+              "link": portal._base() + "/dashboard", **(details or {})}
     if not invited:
         answer["invite_error"] = invite_error
     return answer
+
+
+@router.post("/collectors/move")
+async def move_collector(body: MoveRequest, request: Request,
+                         x_admin_key: Optional[str] = Header(None)):
+    """
+    20 Dec 2026: move a data collector to another hospital. Their account, DC
+    ID, phone and Telegram stay; from now on they see and hear that hospital.
+    """
+    lead = await _lead(request, x_admin_key)
+    email = body.email.strip().lower()
+    hospital_id = body.hospital_id.strip()
+    async with _pool().acquire() as conn:
+        found = await _collector(conn, email, lead)
+        if not await conn.fetchval("SELECT 1 FROM hospitals WHERE hospital_id = $1 AND active",
+                                   hospital_id):
+            raise HTTPException(status_code=404, detail="no such hospital")
+        if found["hospitals"] == [hospital_id]:
+            raise HTTPException(status_code=409, detail=f"{email} is already at {hospital_id}")
+        place = await place_for_hospital(conn, hospital_id, lead.email)
+        await conn.execute("UPDATE portal_people SET place_id = $2 "
+                           "WHERE email = $1 AND removed_at IS NULL", email, place["place_id"])
+        hospital = await _hospital_name(conn, hospital_id)
+    await portal._audit("portal.person_moved", lead.email, {
+        "email": email, "role": "collector", "from": found["hospitals"],
+        "hospital_id": hospital_id, "place_id": place["place_id"],
+        "by_role": lead.role, "via": "team"})
+    if lead.role != "admin":
+        await tell_owner(f"\U0001F465 {lead.email} moved data collector {email} from "
+                         f"{', '.join(found['hospitals']) or 'no hospital'} to {hospital}")
+    return {"status": "moved", "email": email, "hospital_id": hospital_id,
+            "from": found["hospitals"], "place_id": place["place_id"]}
 
 
 @router.post("/collectors/remove")
