@@ -2068,7 +2068,7 @@ async function whoAmI() {
       $("navPeople").hidden = false;
       const label = $("navPeople").querySelector(".label");
       if (label) label.textContent = "Data collectors";
-      VIEWS.people = ["Data collectors", "The data collectors of the hospitals you look after", false];
+      VIEWS.people = ["Data collectors", "Add, move and remove data collectors at every hospital", false];
       $("teamPanel").hidden = false;
       loadTeam();
     }
@@ -2665,6 +2665,13 @@ function fillHospitalPicker() {
 
 function teamHtml(data, admin) {
   const when = (iso) => (iso ? new Date(iso).toLocaleString([], { timeZone: "Asia/Dhaka" }) : "never");
+  // 20 Dec 2026: researchers run every hospital's collectors, and move them.
+  const allHospitals = (data.hospitals || []).map((h) => [h.hospital_id, h.name || h.hospital_id]);
+  const moveMenu = (c) => `<select class="chip" data-tmove="${esc(c.email)}" aria-label="Move ${esc(c.email)} to another hospital">`
+    + `<option value="">Move to…</option>`
+    + allHospitals.filter(([id]) => !(c.hospitals || []).includes(id))
+      .map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join("")
+    + `</select>`;
   const rows = (list) => `<table><thead><tr><th>Data collector</th><th>Phone</th><th>Telegram</th>`
     + `<th>On shift now</th><th>Last signed in</th><th>Added by</th><th></th></tr></thead><tbody>`
     + list.map((c) => `<tr>`
@@ -2681,16 +2688,16 @@ function teamHtml(data, admin) {
           return `<button type="button" class="chip" data-tdetail="${field}" data-who="${esc(c.email)}" `
             + `data-current="${esc(c[field] || "")}">${label}</button>`;
         }).join(" ")
+        + ` ${moveMenu(c)}`
         + ` <button type="button" class="chip" data-tremove="${esc(c.email)}">Remove</button>`)
       + `</tr>`).join("") + `</tbody></table>`;
   const hs = data.hospitals || [];
   if (!hs.length) {
-    return empty(admin ? "No working hospitals" : "No hospitals are assigned to you yet",
-                 admin ? "" : "The owner decides which hospitals you look after.", true);
+    return empty("No working hospitals", "", true);
   }
   // 30 Nov 2026: one tile per hospital in a row; the chosen hospital's
   // collectors below it - no scrolling through every hospital.
-  const unplaced = admin ? (data.unplaced || []) : [];
+  const unplaced = data.unplaced || [];
   const ids = hs.map((h) => h.hospital_id).concat(unplaced.length ? ["__none"] : []);
   if (!ids.includes(TEAM_HOSPITAL)) TEAM_HOSPITAL = unplaced.length ? "__none" : ids[0];
   const tile = (id, name, cs, extra) => {
@@ -2709,7 +2716,7 @@ function teamHtml(data, admin) {
   if (TEAM_HOSPITAL === "__none") {
     return html + `<section class="teamhosp"><div class="head wrap"><h4>${tag("bad", "At no hospital")}</h4>`
       + `<span class="hint">Their place covers no hospital, so they see and hear nothing. `
-      + `Add them again at their hospital, or remove them.</span></div>${rows(unplaced)}</section>`;
+      + `Move them to their hospital, or remove them.</span></div>${rows(unplaced)}</section>`;
   }
   const h = hs.find((x) => x.hospital_id === TEAM_HOSPITAL);
   const cs = h.collectors || [];
@@ -2722,7 +2729,11 @@ function teamHtml(data, admin) {
     + ` · researchers: ${leads}</span></div>`
     + `<form class="peopleform body" data-tadd="${esc(h.hospital_id)}">`
     + `<label>Google email of a new data collector at ${esc(h.name || h.hospital_id)}`
-    + `<input type="email" required autocomplete="off" placeholder="name@gmail.com"></label>`
+    + `<input type="email" name="email" required autocomplete="off" placeholder="name@gmail.com"></label>`
+    + `<label>DC ID<input type="text" name="collector_code" required autocomplete="off" `
+    + `maxlength="20" pattern="[A-Za-z0-9-]{1,20}" placeholder="DC-07"></label>`
+    + `<label>Official name<input type="text" name="official_name" autocomplete="off" maxlength="200"></label>`
+    + `<label>Phone<input type="tel" name="phone" autocomplete="off" maxlength="40" placeholder="+8801…"></label>`
     + `<button type="submit" class="primary">Add data collector</button></form>`
     + (cs.length ? rows(cs) : `<p class="hint body">No data collectors here yet.</p>`)
     + `</section>`;
@@ -2761,10 +2772,11 @@ function wireTeam(el) {
     const f = e.target.closest("form[data-tadd]");
     if (!f) return;
     e.preventDefault();
-    const input = f.querySelector("input");
+    const val = (name) => ((f.querySelector(`[name="${name}"]`) || {}).value || "").trim();
     try {
-      const r = await adminCall("POST", `${TEAM_PATH}/collectors`,
-                                { email: input.value.trim(), hospital_id: f.dataset.tadd });
+      const r = await adminCall("POST", `${TEAM_PATH}/collectors`, {
+        email: val("email"), hospital_id: f.dataset.tadd, collector_code: val("collector_code"),
+        official_name: val("official_name") || null, phone: val("phone") || null });
       await reloadTeam();
       teamSay(r.invited ? `Added ${r.email}. An invitation email was sent.`
         : `Added ${r.email}. No invitation email was sent (${r.invite_error || "mail is not set up"}): `
@@ -2796,8 +2808,27 @@ function wireTeam(el) {
     } catch (err) { window.alert(`Not removed: ${err.message}`); }
   });
 }
+function wireTeamMove(el) {
+  el.addEventListener("change", async (e) => {
+    const sel = e.target.closest("select[data-tmove]");
+    if (!sel || !sel.value) return;
+    const to = sel.options[sel.selectedIndex].text;
+    if (!window.confirm(`Move ${sel.dataset.tmove} to ${to}? From now on they see and get the alerts of ${to}.`)) {
+      sel.value = "";
+      return;
+    }
+    try {
+      await adminCall("POST", `${TEAM_PATH}/collectors/move`,
+                      { email: sel.dataset.tmove, hospital_id: sel.value });
+      await reloadTeam();
+      teamSay(`${sel.dataset.tmove} now works at ${to}.`);
+    } catch (err) { sel.value = ""; window.alert(`Not moved: ${err.message}`); }
+  });
+}
 wireTeam($("people"));
 wireTeam($("team"));
+wireTeamMove($("people"));
+wireTeamMove($("team"));
 
 $("peopleForm").addEventListener("submit", async (e) => {
   e.preventDefault();
