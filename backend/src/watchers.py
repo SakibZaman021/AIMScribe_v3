@@ -607,6 +607,15 @@ async def _still_wrong(conn, family: str, first: Dict[str, Any],
             return "ended", "the patient did not consent; the recording was deleted"
         if s["closed_at"] is not None:
             return "fixed", f"the recording was stopped at {hhmm(s['closed_at'])}"
+        # 25 Dec: a PC that went offline is not "still running"; it closes the
+        # recording when it is next on.
+        last = await conn.fetchval("""
+            SELECT max(COALESCE(captured_end_at, committed_at)) FROM segments
+             WHERE session_id = $1
+        """, first["session_id"])
+        if last is None or last < now - collectors.STILL_SENDING:
+            return "ended", (f"the recording's audio ended at {hhmm(last)}" if last
+                             else "no longer watched: no audio of it came in")
         minutes = int((now - s["opened_at"]).total_seconds() // 60)
         return "still", f"the recording is still running ({minutes} min)"
     if family == "paused":
@@ -1291,6 +1300,8 @@ async def hospital_report(conn, hospital_id: str, day: date, shift: str = "day")
                EXISTS (SELECT 1 FROM session_refusals x
                         WHERE x.session_id = s.session_id) AS refused,
                (SELECT count(*) FROM segments g WHERE g.session_id = s.session_id) AS received,
+               (SELECT max(COALESCE(g.captured_end_at, g.committed_at)) FROM segments g
+                 WHERE g.session_id = s.session_id) AS last_audio_at,
                (SELECT count(*) FROM integrity_alerts a WHERE a.session_id = s.session_id
                   AND a.alert_type = 'microphone_switched') AS switches,
                EXISTS (SELECT 1 FROM integrity_alerts a WHERE a.session_id = s.session_id
@@ -1311,7 +1322,9 @@ async def hospital_report(conn, hospital_id: str, day: date, shift: str = "day")
     closed = [r for r in recs if r["closed_at"] is not None]
     lengths = [float(r["total_duration_seconds"] or 0) for r in closed]
     short = [r for r in closed if float(r["total_duration_seconds"] or 0) < SHORT_SECONDS]
-    long_ = [r for r in recs if (r["closed_at"] or now) - r["opened_at"] > collectors.TOO_LONG]
+    # By its audio: one left open by a PC that went offline did not run on.
+    long_ = [r for r in recs if (r["last_audio_at"] or r["closed_at"] or r["opened_at"])
+             - r["opened_at"] > collectors.TOO_LONG]
     still_open = [r for r in recs if r["closed_at"] is None]
     doctors = sorted({r["doctor_id"] for r in recs if r["doctor_id"]})
 

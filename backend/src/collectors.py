@@ -73,6 +73,7 @@ UNRECORDED_MIN = 2                        # ...and this many in the hour is told
 SILENT_RECORDING_SECONDS = 8              # this much pure silence is told
 AUTO_CLOSE_AFTER = timedelta(hours=1)     # a shift nobody ended
 TOO_LONG = timedelta(minutes=60)          # a recording nobody stopped (038)
+STILL_SENDING = timedelta(minutes=10)     # 25 Dec: its last audio this recent = still running
 PAUSE_ALERT = timedelta(minutes=2)        # 18 Nov: a recording paused this long
 JABRA_SETTLE = timedelta(minutes=2)       # 21 Nov: off the Jabra this long before an alert
 LEGEND_KEY = "legend:v1"                  # 21 Nov: what the circles mean, sent once each
@@ -2156,7 +2157,12 @@ class Notifier:
         import cards
         await cards.boards(conn)
 
-    # -- a recording left running: the doctor forgot to press Stop (038)
+    # -- a recording left running: the doctor forgot to press Stop (038).
+    # 25 Dec: not closed is not the same as running. A PC that goes offline at
+    # the end of the day closes its last recording when it is next switched on,
+    # so every such evening told the collectors of a recording "running 60 min"
+    # on a PC that was off. Running means its audio is still coming in; a
+    # recording that goes on later is told then.
     async def recordings_too_long(self, conn) -> None:
         rows = await conn.fetch("""
             SELECT s.session_id, s.opened_at, s.hospital_id, s.device_id, d.machine_name
@@ -2165,10 +2171,13 @@ class Notifier:
                AND s.confirmation IS DISTINCT FROM 'refused'
                AND s.opened_at < now() - $1::interval
                AND s.opened_at > now() - interval '12 hours'
+               AND EXISTS (SELECT 1 FROM segments g WHERE g.session_id = s.session_id
+                              AND COALESCE(g.captured_end_at, g.committed_at)
+                                  > now() - $2::interval)
                AND NOT EXISTS (SELECT 1 FROM collector_notifications n
                                 WHERE n.event_key = 'long:' || s.session_id)
              ORDER BY s.opened_at LIMIT 100
-        """, TOO_LONG)
+        """, TOO_LONG, STILL_SENDING)
         for r in rows:
             where = f"{r['hospital_id']}, {r['machine_name'] or 'a PC'}"
             minutes = int((datetime.now(timezone.utc) - r["opened_at"]).total_seconds() // 60)

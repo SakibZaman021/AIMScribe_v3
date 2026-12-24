@@ -586,6 +586,8 @@ async def test_a_refused_recording_has_ended_and_no_alert_calls_it_running(dbs, 
                                "created_at": session["opened_at"]},
                 datetime.now(timezone.utc))
             assert state == "ended" and "did not consent" in how
+            # Its audio still coming in, so only the refusal keeps it quiet.
+            await _audio(conn, sid, minutes_ago=1)
             # A refused one still open from before 18 Nov (migration 046 ends it).
             await conn.execute("UPDATE sessions SET closed_at = NULL, close_reason = NULL "
                                "WHERE session_id = $1", sid)
@@ -595,6 +597,57 @@ async def test_a_refused_recording_has_ended_and_no_alert_calls_it_running(dbs, 
     finally:
         _unserve()
     assert not any("PREFUSE18" in x for x in sent)
+
+
+async def _audio(conn, sid, minutes_ago, seq=1):
+    """A piece of `sid` whose audio ended that long ago."""
+    digest = os.urandom(32)
+    await conn.execute("""
+        INSERT INTO chain_entries (session_id, entry_no, entry_type, payload, payload_sha256,
+                                   prev_hash, entry_hash, device_signature, occurred_at)
+        VALUES ($1, $2, 'segment', '{}', $3, $3, $3, $3, now()) ON CONFLICT DO NOTHING
+    """, sid, seq, digest)
+    await conn.execute("""
+        INSERT INTO segments (session_id, seq_no, entry_no, object_key, sha256, bytes,
+                              duration_seconds, state, captured_end_at)
+        VALUES ($1, $2, $2, $3, $4, 100, 60.0, 'committed',
+                now() - make_interval(mins => $5))
+    """, sid, seq, f"audio/{sid}/seg_{seq:05d}.wav", digest, minutes_ago)
+
+
+async def test_a_recording_is_running_only_while_its_audio_comes_in(dbs, monkeypatch):
+    """25 Dec: "running 60 min" at 21:30 and 21:55, from Mirpur PCs off since 20:57."""
+    import collectors
+    import watchers
+    device = await enrolled_device(dbs.repo)
+    sid = await _linked_session(dbs, device, visit(patient_id="PLONG25"))
+    told = []
+
+    async def notify(conn, **kw):
+        told.append(kw["event_key"])
+
+    monkeypatch.setattr(collectors, "notify", notify)
+    first = {"session_id": sid, "device_id": device["device_id"],
+             "created_at": datetime.now(timezone.utc)}
+    async with dbs.rec.acquire() as conn:
+        await conn.execute("UPDATE sessions SET opened_at = now() - interval '65 minutes' "
+                           "WHERE session_id = $1", sid)
+        check = collectors.Notifier().recordings_too_long
+        # No audio at all, then audio that ended 40 minutes ago: the PC is off.
+        await check(conn)
+        await _audio(conn, sid, minutes_ago=40)
+        await check(conn)
+        assert f"long:{sid}" not in told
+        state, how = await watchers._still_wrong(conn, "long", first,
+                                                 datetime.now(timezone.utc))
+        assert state == "ended" and "audio ended at" in how
+        # The PC comes back and the same recording goes on: now it is told.
+        await _audio(conn, sid, minutes_ago=1, seq=2)
+        await check(conn)
+        assert f"long:{sid}" in told
+        state, how = await watchers._still_wrong(conn, "long", first,
+                                                 datetime.now(timezone.utc))
+        assert state == "still" and "still running" in how
 
 
 async def test_closing_names_the_recording_and_links_the_visit(dbs):
