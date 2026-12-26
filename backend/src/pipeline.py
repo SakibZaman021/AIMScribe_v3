@@ -428,12 +428,13 @@ async def sweep(force: bool = False) -> Dict[str, int]:
                     inserted = await conn.fetchval("""
                         INSERT INTO pipeline_jobs (job_id, kind, rec, session_id, part_no,
                                                    copy_object_key, audio_sha256, audio_bytes,
-                                                   state, last_error)
-                        VALUES ($1, 'lab', $2, $3, $4, $5, $6, $7, $8, $9)
+                                                   state, last_error, grade)
+                        VALUES ($1, 'lab', $2, $3, $4, $5, $6, $7, $8, $9, $10)
                         ON CONFLICT DO NOTHING RETURNING 1
                     """, f"lab_{uuid.uuid4().hex}", rec, session_id, part_no,
                         row["object_key"], bytes(row["plain_sha256"]), size,
-                        "skipped" if skip else "ready", skip)
+                        "skipped" if skip else "ready", skip,
+                        lab_grade(bytes(track) if track else None))
                 counts["queued"] += 1 if inserted else 0
         async with repo._acquire() as conn:
             counts["compare"] = int((await conn.execute("""
@@ -502,15 +503,23 @@ def lab_skip_reason(seconds: Optional[float], track: Optional[bytes],
     return None
 
 
+def lab_grade(track: Optional[bytes]) -> Optional[str]:
+    """The speech grade the queue is ordered by; None = no sound map, sent last."""
+    import usability
+    speech = usability.speech(track) if track else None
+    return speech["grade"] if speech else None
+
+
 async def apply_lab_rule_to_waiting() -> Dict[str, int]:
     """
     The same rule for lab jobs made before it (waiting, held or failed, not yet
-    worked): those that would not be sent now are skipped. Once per process.
+    worked): those that would not be sent now are skipped, and those without a
+    grade get theirs, so the best are sent first. Once per process.
     """
     repo = _repo()
     async with repo._acquire() as conn:
         rows = await conn.fetch("""
-            SELECT j.job_id, s.total_duration_seconds, p.start_seconds, p.end_seconds,
+            SELECT j.job_id, j.grade, s.total_duration_seconds, p.start_seconds, p.end_seconds,
                    (j.part_no IS NOT NULL) AS is_part, m.track
               FROM pipeline_jobs j JOIN sessions s ON s.session_id = j.session_id
               LEFT JOIN consultation_parts p ON p.session_id = j.session_id
@@ -518,6 +527,15 @@ async def apply_lab_rule_to_waiting() -> Dict[str, int]:
               LEFT JOIN sound_maps m ON m.session_id = j.session_id
              WHERE j.kind = 'lab' AND j.state IN ('ready', 'parked')
         """)
+        grades = [(r["job_id"], lab_grade(bytes(r["track"]))) for r in rows
+                  if r["grade"] is None and r["track"]]
+        grades = [(job_id, grade) for job_id, grade in grades if grade]
+        if grades:
+            await conn.execute("""
+                UPDATE pipeline_jobs j SET grade = g.grade
+                  FROM unnest($1::text[], $2::text[]) AS g(job_id, grade)
+                 WHERE j.job_id = g.job_id
+            """, [g[0] for g in grades], [g[1] for g in grades])
         skipped: Dict[str, int] = {}
         for r in rows:
             part = ({"start_seconds": r["start_seconds"], "end_seconds": r["end_seconds"]}
@@ -607,7 +625,8 @@ async def claim(body: ClaimRequest, machine=Depends(require_machine)):
                        updated_at = now()
                  WHERE job_id IN (SELECT job_id FROM pipeline_jobs
                                    WHERE kind = $3 AND state = 'ready' AND next_try_at <= now()
-                                   ORDER BY created_at
+                                   -- 26 Dec 2026, the owner's order: grade A first, then B, C, D
+                                   ORDER BY grade NULLS LAST, created_at
                                    FOR UPDATE SKIP LOCKED LIMIT $4)
                 RETURNING *
             """, machine["machine_id"], LEASE, kind, room)
