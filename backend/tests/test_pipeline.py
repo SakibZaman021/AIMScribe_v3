@@ -787,3 +787,59 @@ async def test_the_rule_is_applied_once_to_jobs_already_waiting(world):
     assert skipped == {"not sent to the lab: 2 minutes or shorter": 1}
     async with world.dbs.rec.acquire() as conn:
         assert await conn.fetchval("SELECT state FROM pipeline_jobs WHERE session_id = $1", sid) == "skipped"
+
+
+def _track(good: int) -> bytes:
+    """Two minutes of quiet room, then `good` seconds of loud speech and the rest faint."""
+    return bytes([30]) * 120 + bytes([80]) * good + bytes([62]) * (480 - good)
+
+
+async def test_the_lab_gets_grade_a_first_then_b_c_d(world):
+    """26 Dec 2026, the owner: all grade A first, then B, then C and D; the
+    oldest first inside a grade, however late a better one came."""
+    lab = await world.enrol("lab")
+    tracks = {"D": _track(50), "B": _track(290), "C": _track(150), "A": _track(430)}
+    order = []
+    for grade in ("D", "B", "C", "A", "A2", "B2"):
+        sid, _ = await world.recording(track=tracks[grade[0]])
+        await pipeline.sweep(force=True)
+        order.append((grade, sid))
+    async with world.dbs.rec.acquire() as conn:
+        rows = {r["session_id"]: r for r in await conn.fetch(
+            "SELECT session_id, rec, grade FROM pipeline_jobs WHERE kind = 'lab' "
+            "AND session_id = ANY($1)", [sid for _, sid in order])}
+    assert {g: rows[sid]["grade"] for g, sid in order} == {g: g[0] for g, _ in order}
+    names = {rows[sid]["rec"]: g for g, sid in order}
+    sent = []
+    for _ in range(200):
+        jobs = (await lab.call("POST", "/claim", {"max": 1, "wait": 0})).json()["jobs"]
+        if not jobs:
+            break
+        sent += [names[j["rec"]] for j in jobs if j["rec"] in names]
+        async with world.dbs.rec.acquire() as conn:      # make room for the next one
+            await conn.execute("UPDATE pipeline_jobs SET state = 'done', done_at = now() "
+                               "WHERE job_id = $1", jobs[0]["job_id"])
+    assert sent == ["A", "A2", "B", "B2", "C", "D"]
+
+
+async def test_jobs_already_waiting_get_their_grade(world):
+    """Those queued before the order existed, the held ones too; without a
+    sound map there is no grade. A held job stays held."""
+    plain, _ = await world.recording(track=_track(290))
+    held, _ = await world.recording(track=_track(430))
+    unknown, _ = await world.recording()
+    await pipeline.sweep(force=True)
+    sids = [plain, held, unknown]
+    async with world.dbs.rec.acquire() as conn:
+        await conn.execute("UPDATE pipeline_jobs SET grade = NULL WHERE session_id = ANY($1)", sids)
+        await conn.execute("UPDATE pipeline_jobs SET next_try_at = '2099-01-01', last_error = "
+                           "'held by the owner' WHERE session_id = $1", held)
+        await conn.execute("DELETE FROM sound_maps WHERE session_id = $1", unknown)
+    await pipeline.apply_lab_rule_to_waiting()
+    async with world.dbs.rec.acquire() as conn:
+        rows = {r["session_id"]: r for r in await conn.fetch(
+            "SELECT session_id, state, grade, last_error, next_try_at FROM pipeline_jobs "
+            "WHERE session_id = ANY($1)", sids)}
+    assert rows[plain]["grade"] == "B" and rows[held]["grade"] == "A"
+    assert rows[unknown]["grade"] is None and rows[unknown]["state"] == "ready"
+    assert rows[held]["last_error"] == "held by the owner" and rows[held]["next_try_at"].year >= 2098
