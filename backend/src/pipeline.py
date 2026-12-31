@@ -87,6 +87,10 @@ TICKET_SECONDS = 24 * 3600
 LEASE = timedelta(minutes=30)
 BACKOFF_SECONDS = (300, 1800, 7200)          # after the 1st, 2nd and 3rd failure
 MAX_ATTEMPTS = 4                             # then parked for a person
+# 30 Dec 2026: the lab's program answers a job whose result waits for a person's
+# approval with /fail and one of these reasons. That is not a failure: the job is
+# offered again (it answers at once, without the audio) until the result comes.
+_APPROVAL_WAIT = re.compile(r"^(PreviouslyHeld|ReviewFindings)\b")
 SWEEP_EVERY = 30.0
 # 17 Dec 2026, the owner: the lab gets a recording only when it has sound (speech
 # grade A-D; E is no sound) and lasts more than 2 minutes. The rest is 'skipped'.
@@ -625,8 +629,10 @@ async def claim(body: ClaimRequest, machine=Depends(require_machine)):
                        updated_at = now()
                  WHERE job_id IN (SELECT job_id FROM pipeline_jobs
                                    WHERE kind = $3 AND state = 'ready' AND next_try_at <= now()
-                                   -- 26 Dec 2026, the owner's order: grade A first, then B, C, D
-                                   ORDER BY grade NULLS LAST, created_at
+                                   -- 26 Dec 2026, the owner's order: grade A first, then B, C, D.
+                                   -- 30 Dec: before them the jobs already worked and waiting for
+                                   -- the lab's approval, or a B result would wait for every A
+                                   ORDER BY waiting_since IS NULL, grade NULLS LAST, created_at
                                    FOR UPDATE SKIP LOCKED LIMIT $4)
                 RETURNING *
             """, machine["machine_id"], LEASE, kind, room)
@@ -937,11 +943,35 @@ async def fresh_ticket(job_id: str, machine=Depends(require_machine)):
     return {"job_id": job_id, "ticket": issue_ticket(job, machine), "keep_as": keep_as(job)}
 
 
+async def _wait_for_approval(job: Dict[str, Any], reason: str) -> Dict[str, Any]:
+    """
+    Offer it again later, not counted as an attempt and never parked: every 2 hours
+    on the first day, every 6 hours for two weeks, then once a day.
+    """
+    async with _repo()._acquire() as conn:
+        seconds = await conn.fetchval("""
+            UPDATE pipeline_jobs
+               SET state = 'ready', machine_id = NULL, lease_until = NULL,
+                   attempts = GREATEST(attempts - 1, 0), last_error = $2,
+                   waiting_since = coalesce(waiting_since, now()), updated_at = now(),
+                   next_try_at = now() + CASE
+                       WHEN waiting_since IS NULL
+                         OR waiting_since > now() - interval '1 day' THEN interval '2 hours'
+                       WHEN waiting_since > now() - interval '14 days' THEN interval '6 hours'
+                       ELSE interval '1 day' END
+             WHERE job_id = $1
+            RETURNING extract(epoch FROM next_try_at - now())::int
+        """, job["job_id"], reason)
+    return {"job_id": job["job_id"], "state": "ready", "next_try_in_seconds": seconds}
+
+
 @router.post("/jobs/{job_id}/fail")
 async def fail_job(job_id: str, body: FailBody, machine=Depends(require_machine)):
     job = await _job_for(job_id, machine, kind=ROLE_KIND[machine["role"]])
     check_ticket(body.ticket, job, machine, STEPS[job["kind"]][0])
     _holds(job, machine, review=True)
+    if job["kind"] == "lab" and _APPROVAL_WAIT.match(body.reason.strip()):
+        return await _wait_for_approval(job, body.reason)
     attempts = job["attempts"]
     parked = attempts >= MAX_ATTEMPTS
     wait = BACKOFF_SECONDS[min(attempts, len(BACKOFF_SECONDS)) - 1] if attempts else 0
@@ -949,7 +979,7 @@ async def fail_job(job_id: str, body: FailBody, machine=Depends(require_machine)
         await conn.execute("""
             UPDATE pipeline_jobs SET state = $2, machine_id = NULL, lease_until = NULL,
                    next_try_at = now() + make_interval(secs => $3), last_error = $4,
-                   updated_at = now()
+                   waiting_since = NULL, updated_at = now()
              WHERE job_id = $1
         """, job_id, "parked" if parked else "ready", float(wait), body.reason)
     if parked:

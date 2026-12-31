@@ -843,3 +843,94 @@ async def test_jobs_already_waiting_get_their_grade(world):
     assert rows[plain]["grade"] == "B" and rows[held]["grade"] == "A"
     assert rows[unknown]["grade"] is None and rows[unknown]["state"] == "ready"
     assert rows[held]["last_error"] == "held by the owner" and rows[held]["next_try_at"].year >= 2098
+
+
+async def _due(world, job_id):
+    async with world.dbs.rec.acquire() as conn:
+        await conn.execute("UPDATE pipeline_jobs SET next_try_at = now() WHERE job_id = $1", job_id)
+
+
+async def test_waiting_for_the_labs_approval_is_not_a_failure(world):
+    """30 Dec 2026: the lab's program says /fail while a result waits for a person's
+    approval. However often, the job is offered again and the approved result comes."""
+    lab = await world.enrol("lab")
+    sid, key, job = await _claimed(world, lab)
+    for reason in ["ReviewFindings"] + ["PreviouslyHeld"] * 8:
+        answer = await lab.call("POST", f"/jobs/{job['job_id']}/fail",
+                                {"ticket": job["ticket"], "reason": reason})
+        assert answer.json()["state"] == "ready", answer.text
+        assert 7100 < answer.json()["next_try_in_seconds"] <= 7200
+        async with world.dbs.rec.acquire() as conn:
+            row = await conn.fetchrow("SELECT attempts, waiting_since FROM pipeline_jobs "
+                                      "WHERE job_id = $1", job["job_id"])
+        assert row["attempts"] == 0 and row["waiting_since"] is not None
+        await _due(world, job["job_id"])
+        job = (await lab.call("POST", "/claim", {"max": 1, "wait": 0})).json()["jobs"][0]
+    path = f"/jobs/{job['job_id']}/results"
+    assert (await lab.call("POST", f"{path}/transcript", _result(job, TRANSCRIPT))).status_code == 200
+    assert (await lab.call("POST", f"{path}/ner", _result(job, NER))).status_code == 200
+    async with world.dbs.rec.acquire() as conn:
+        assert await conn.fetchval("SELECT state FROM pipeline_jobs WHERE job_id = $1",
+                                   job["job_id"]) == "done"
+
+
+async def test_an_approval_wait_is_asked_less_often_and_a_real_failure_still_counts(world):
+    lab = await world.enrol("lab")
+    _, _, job = await _claimed(world, lab)
+    for days, seconds in ((3, 6 * 3600), (20, 24 * 3600)):
+        async with world.dbs.rec.acquire() as conn:
+            await conn.execute("UPDATE pipeline_jobs SET waiting_since = now() - "
+                               "make_interval(days => $2) WHERE job_id = $1", job["job_id"], days)
+        answer = await lab.call("POST", f"/jobs/{job['job_id']}/fail",
+                                {"ticket": job["ticket"], "reason": "PreviouslyHeld"})
+        assert abs(answer.json()["next_try_in_seconds"] - seconds) < 60
+        await _due(world, job["job_id"])
+        job = (await lab.call("POST", "/claim", {"max": 1, "wait": 0})).json()["jobs"][0]
+    failed = await lab.call("POST", f"/jobs/{job['job_id']}/fail",
+                            {"ticket": job["ticket"], "reason": "model command exited with status 1"})
+    assert failed.json()["next_try_in_seconds"] == 300
+    async with world.dbs.rec.acquire() as conn:
+        row = await conn.fetchrow("SELECT attempts, waiting_since FROM pipeline_jobs "
+                                  "WHERE job_id = $1", job["job_id"])
+    assert row["attempts"] == 1 and row["waiting_since"] is None
+
+
+async def test_a_job_waiting_for_approval_goes_before_new_work(world):
+    """Its result is ready: a grade B one must not wait for every new grade A."""
+    lab = await world.enrol("lab")
+    b, _ = await world.recording(track=_track(290))
+    await pipeline.sweep(force=True)
+    job = (await lab.call("POST", "/claim", {"max": 1, "wait": 0})).json()["jobs"][0]
+    await lab.call("POST", f"/jobs/{job['job_id']}/fail",
+                   {"ticket": job["ticket"], "reason": "ReviewFindings"})
+    await world.recording()                                  # a new grade A
+    await pipeline.sweep(force=True)
+    first = (await lab.call("POST", "/claim", {"max": 1, "wait": 0})).json()["jobs"][0]
+    assert first["job_id"] != job["job_id"]                   # its 2 hours are not over
+    await _due(world, job["job_id"])
+    await world.recording()
+    await pipeline.sweep(force=True)
+    second = (await lab.call("POST", "/claim", {"max": 1, "wait": 0})).json()["jobs"][0]
+    assert second["job_id"] == job["job_id"]
+
+
+async def test_the_jobs_parked_for_approval_start_again_once(world):
+    """Migration 064: only those parked or counted for the approval, and only once."""
+    from pathlib import Path
+    sql = (Path(__file__).resolve().parents[1] / "scripts"
+           / "064_v3_lab_approval_wait.sql").read_text(encoding="utf-8")
+    sids = [(await world.recording())[0] for _ in range(3)]
+    await pipeline.sweep(force=True)
+    async with world.dbs.rec.acquire() as conn:
+        for sid, reason in zip(sids, ("PreviouslyHeld", "ReviewFindings",
+                                      "model command exited with status 1")):
+            await conn.execute("UPDATE pipeline_jobs SET state = 'parked', attempts = 4, "
+                               "last_error = $2 WHERE session_id = $1", sid, reason)
+        await conn.execute(sql)
+        states = [await conn.fetchrow("SELECT state, attempts, waiting_since FROM pipeline_jobs "
+                                      "WHERE session_id = $1", sid) for sid in sids]
+        assert [(r["state"], r["attempts"]) for r in states] == [("ready", 0), ("ready", 0), ("parked", 4)]
+        await conn.execute("UPDATE pipeline_jobs SET next_try_at = '2099-01-01' WHERE session_id = $1", sids[0])
+        await conn.execute(sql)
+        assert (await conn.fetchval("SELECT next_try_at FROM pipeline_jobs WHERE session_id = $1",
+                                    sids[0])).year >= 2098

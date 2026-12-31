@@ -197,6 +197,7 @@ WITH f AS (
 ), r AS (
     SELECT f.*, c.object_key, (js.object_key IS NOT NULL) AS has_prescription,
            lab.job_id, lab.state AS job_state, lab.last_error, lab.done_at,
+           lab.waiting_since,
            length(t.body->>'text') AS transcript_chars,
            CASE WHEN n.body IS NULL THEN NULL
                 ELSE jsonb_array_length(coalesce(n.body->'entities', '[]'::jsonb)) END
@@ -214,7 +215,8 @@ WITH f AS (
            AND regexp_replace(j.object_key, '^.*/', '') = f.stem || '.v' || j.version || '.json.enc'
          ORDER BY j.version DESC LIMIT 1) js ON true
       LEFT JOIN LATERAL (
-        SELECT p.job_id, p.state, p.last_error, p.done_at FROM pipeline_jobs p
+        SELECT p.job_id, p.state, p.last_error, p.done_at, p.waiting_since
+          FROM pipeline_jobs p
          WHERE p.kind = 'lab' AND p.copy_object_key = c.object_key
          ORDER BY p.run DESC LIMIT 1) lab ON true
       LEFT JOIN pipeline_results t ON t.job_id = lab.job_id AND t.kind = 'transcript'
@@ -228,6 +230,7 @@ WITH f AS (
                 WHEN r.job_state = 'parked' THEN 'failed'
                 WHEN r.job_state = 'skipped' THEN 'skipped'
                 WHEN r.job_state = 'leased' THEN 'at_lab'
+                WHEN r.job_state = 'review' OR r.waiting_since IS NOT NULL THEN 'approval'
                 WHEN r.last_error IN ($4, $5) THEN 'old'
                 ELSE 'waiting' END AS lab
       FROM r
@@ -239,7 +242,7 @@ SELECT * FROM s
  WHERE $7::text = 'all' OR $7 = 'not_mine'
     OR ($7 = 'finished' AND lab = 'finished')
     OR ($7 = 'at_lab' AND lab = 'at_lab')
-    OR ($7 = 'waiting' AND lab IN ('waiting', 'queued', 'old'))
+    OR ($7 = 'waiting' AND lab IN ('waiting', 'queued', 'old', 'approval'))
     OR ($7 = 'failed' AND lab = 'failed')
     OR ($7 = 'not_archived' AND lab IN ('not_confirmed', 'archiving'))
  ORDER BY session_date DESC, local_start DESC NULLS LAST, session_id, part_no
