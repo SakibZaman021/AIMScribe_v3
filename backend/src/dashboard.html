@@ -406,6 +406,15 @@
             <span id="bMsg" class="hint" role="status"></span>
           </div>
           <p class="hint" id="bFolderNote"></p>
+          <details class="blist" id="bListBox">
+            <summary>Download a list of recordings as one ZIP</summary>
+            <label class="field col"><span>Recording IDs, copied from a spreadsheet column, most important first</span>
+              <textarea id="bList" rows="5" spellcheck="false" autocomplete="off"></textarea></label>
+            <div class="bgo">
+              <button type="button" class="primary" id="bListGo" disabled>Download ZIP of the list</button>
+              <span id="bListMsg" class="hint" role="status">The number per batch and the kinds of file above apply.</span>
+            </div>
+          </details>
         </div>
       </section>
       <section class="panel" aria-labelledby="h-bjob" id="bjPanel" hidden>

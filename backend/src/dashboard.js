@@ -3095,6 +3095,32 @@ $("bGo").addEventListener("click", async () => {
   }
 });
 
+/* 2 Jan 2027: exactly the recordings of a list (the IDs pasted from a
+   spreadsheet), the next of them this person does not have yet. */
+function listedIds() {
+  return Array.from(new Set($("bList").value.toUpperCase().match(/\b[0-9A-HJKMNP-TV-Z]{26}\b/g) || []));
+}
+$("bList").addEventListener("input", () => {
+  const n = listedIds().length;
+  $("bListGo").disabled = !n;
+  $("bListMsg").textContent = n ? `${num(n)} recordings in the list.` : "No recording ID found in this text.";
+});
+$("bListGo").addEventListener("click", async () => {
+  const go = $("bListGo"), ids = listedIds();
+  go.disabled = true;
+  $("bListMsg").textContent = "Preparing the ZIP…";
+  try {
+    const batch = await bulkCall("POST", "/batches", null, {
+      recordings: ids, size: Number($("bSize").value) || 50, contents: bulkContents() });
+    const missing = (batch.not_available || []).length;
+    await startZip(batch);
+    $("bListMsg").textContent = `Recordings ${num(batch.first_no)}–${num(batch.last_no)} of ${num(batch.selection_total)}, about ${size(batch.bytes_estimate)}.`
+      + (missing ? ` ${num(missing)} of the list cannot be downloaded.` : "")
+      + " When it has finished, press again for the next ones.";
+  } catch (err) { $("bListMsg").textContent = `Not started: ${err.message}`; }
+  go.disabled = false;
+});
+
 /* The browser saves the ZIP itself; this page only watches the batch. Asked
    first whether it may start, so a refusal is said here, not on a bare page. */
 async function startZip(batch) {
@@ -3728,7 +3754,8 @@ function pNote(received, filled, what) {
 }
 function demographicsBlock(v) {
   const d = v.demographics || {};
-  const fields = [["Sex", d.sex], ["Date of birth", d.date_of_birth], ["Age", d.age],
+  // 2 Jan 2027: this visit's own sex, as CMED sent it, not the patient's latest.
+  const fields = [["Sex", v.sex_sent || d.sex], ["Date of birth", d.date_of_birth], ["Age", d.age],
     ["Blood group", d.blood_group], ["Blood pressure", d.blood_pressure], ["Pulse", d.pulse],
     ["Temperature", d.temperature], ["Weight", d.weight], ["Height", d.height], ["SpO2", d.spo2]];
   const filled = fields.some(([, x]) => x);
@@ -3826,6 +3853,16 @@ async function downloadCsv(params, button, msg, path = "/api/v2/dashboard/clinic
   }
 }
 
+// 2 Jan 2027: CMED sent one patient as female on one visit and male on another.
+function sexCheckNote(c) {
+  if (!c) return "";
+  const days = c.visits.map((x) => x.visit_date || "an undated visit").join(", ");
+  const other = c.visits[0].sex;
+  return `<p class="pnote empty">Check this patient's sex: saved as ${esc(c.saved)}, but CMED sent `
+    + `${esc(other)} for ${c.visits.length === 1 ? "the visit" : "the visits"} of ${esc(days)}. `
+    + `Only CMED can say which is right.</p>`;
+}
+
 // The patient (and visit) on screen, for its download buttons.
 let SHOWN_PATIENT = null;
 async function loadPatient(ref, visit) {
@@ -3851,10 +3888,11 @@ async function loadPatient(ref, visit) {
       : `${d.visits.length} visit${d.visits.length === 1 ? "" : "s"}, newest first.`;
     const scope = visit ? "this visit" : "every visit of this patient";
     $("patientOut").innerHTML = `<section class="panel"><div class="head wrap"><h3>${esc(pt.patient_id || ref)}</h3>
-      <span class="tags">${tag("quiet", pt.cmed_clinic_code || "")}</span></div>
+      <span class="tags">${tag("quiet", pt.cmed_clinic_code || "")}${d.sex_check ? " " + tag("warn", "Check sex") : ""}</span></div>
       <div class="body">
+        ${sexCheckNote(d.sex_check)}
         <div class="pgrid">
-          ${pField("Sex", pt.sex)}${pField("Date of birth", pt.date_of_birth)}${pField("Age", pt.age)}
+          ${pField("Sex", d.sex_check ? "to be checked" : pt.sex)}${pField("Date of birth", pt.date_of_birth)}${pField("Age", pt.age)}
           ${pField("Blood group", pt.blood_group)}${pField("Visits", String(pt.visits || d.visits.length))}
           ${pField("First visit", pt.first_visit)}${pField("Last visit", pt.last_visit)}
         </div>
@@ -3920,7 +3958,7 @@ const LAB_STEP = {
   finished: ["good", "Transcript + NER"], at_lab: ["info", "At the lab"], waiting: ["warn", "Waiting"],
   queued: ["warn", "Queued"], old: ["quiet", "Old · goes at night"], failed: ["bad", "Failed"],
   archiving: ["quiet", "Being archived"], not_confirmed: ["warn", "Not confirmed by CMED"],
-  skipped: ["quiet", "Not sent: no sound or 2 min or shorter"],
+  skipped: ["quiet", "Not sent: grade D or E, or 3 min or shorter"],
   approval: ["warn", "Waiting for the lab's approval"],
 };
 let LR_STATE = "all";

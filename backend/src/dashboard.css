@@ -394,6 +394,9 @@ dialog::backdrop { background: rgba(8, 10, 12, .55); }
 
 /* ---- download in batches ---- */
 .bulk { display: grid; gap: 14px; }
+.blist summary { cursor: pointer; font-weight: 600; }
+.blist .field, .blist .bgo { margin-top: 10px; }
+.blist textarea { width: 100%; min-width: 0; font: inherit; }
 .bulkform { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: end; }
 .bdocs .group-title { display: flex; align-items: center; gap: 8px; }
 .bdocs .group-title .chip { text-transform: none; letter-spacing: 0; font-weight: 600; }

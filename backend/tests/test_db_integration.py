@@ -431,21 +431,68 @@ async def test_previous_visit_from_api2_is_kept(dbs):
     assert previous["visit_date"] == date(2026, 6, 2)
 
 
-async def test_a_failed_load_is_kept_and_retried(dbs):
+async def test_a_failed_load_is_kept_and_retried(dbs, monkeypatch):
     """SRS-CRI-04: the body is safe; the load is recorded and tried again."""
     import integrity
     v = visit()
-    await _send(dbs.clinical, "patient_information", v, _api2(v, demographics={"sex": "female"}))
-    # The same patient now said to be male: the female table's key refuses it.
-    body = _api2(v, demographics={"sex": "male"}, paramedic={"notes": "changed"})
+    body = _api2(v, demographics={"sex": "female"})
     rid, _, _ = await dbs.clinical.receive(
         kind="patient_information", visit=v, hospital_id="HOSP003", body=body,
         body_sha256=integrity.sha256_bytes(integrity.canonical_json(body)))
+
+    async def refuse(*_):
+        raise RuntimeError("the database is away")
+    monkeypatch.setattr(dbs.clinical, "_load_patient_information", refuse)
     assert await dbs.clinical.load(rid) is False
     async with dbs.cli.acquire() as conn:
         row = await conn.fetchrow("SELECT loaded_at, load_error FROM intake_records "
                                   "WHERE id = $1", rid)
     assert row["loaded_at"] is None and row["load_error"]
+    monkeypatch.undo()
+    assert await dbs.clinical.load_pending() >= 1
+    async with dbs.cli.acquire() as conn:
+        row = await conn.fetchrow("SELECT loaded_at, load_error FROM intake_records "
+                                  "WHERE id = $1", rid)
+    assert row["loaded_at"] is not None and row["load_error"] is None
+
+
+@pytest.mark.parametrize("first,then", [("female", "male"), ("male", "female")])
+async def test_a_visit_sent_with_the_other_sex_is_filed_as_sent(dbs, first, then):
+    """2 Jan 2027: three visits were never filed because CMED changed the patient's sex."""
+    a = visit()
+    b = Visit(patient_id=a.patient_id, doctor_id=a.doctor_id,
+              cmed_hospital_id=a.cmed_hospital_id,
+              start_time="2026-12-13T15:00:00+06:00", visit_date="2026-12-13")
+    await _send(dbs.clinical, "patient_information", a, _api2(a, demographics={"sex": first}))
+    await _send(dbs.clinical, "patient_information", b,
+                _api2(b, demographics={"sex": then}, paramedic={"notes": "second"}))
+    async with dbs.cli.acquire() as conn:
+        waiting = await conn.fetchval("SELECT count(*) FROM intake_records WHERE patient_id = $1 "
+                                      "AND loaded_at IS NULL", a.patient_id)
+        saved = await conn.fetchval("SELECT sex FROM patients WHERE patient_id = $1",
+                                    a.patient_id)
+        sent = [r["sex"] for r in await conn.fetch(
+            "SELECT d.sex FROM encounters e JOIN encounter_demographics d USING (encounter_id) "
+            "WHERE e.patient_id = $1 ORDER BY e.patient_information_id", a.patient_id)]
+        vitals = await conn.fetchval(
+            "SELECT count(*) FROM encounters e JOIN paramedic_observations o USING (encounter_id) "
+            "WHERE e.patient_id = $1 AND o.notes = 'second'", a.patient_id)
+        details = {s: await conn.fetchval(f"SELECT count(*) FROM {s}_details WHERE "
+                                          "patient_id = $1", a.patient_id)
+                   for s in ("female", "male")}
+    assert (waiting, saved, sent, vitals) == (0, first, [first, then], 1)
+    assert details == {first: 1, then: 0}
+
+
+async def test_a_sex_not_known_before_is_filled_in(dbs):
+    a = visit()
+    await _send(dbs.clinical, "patient_information", a, _api2(a, demographics={}))
+    await _send(dbs.clinical, "patient_information", a, _api2(a, demographics={"sex": "male"}))
+    await _send(dbs.clinical, "patient_information", a,
+                _api2(a, demographics={"name": "Y"}))
+    async with dbs.cli.acquire() as conn:
+        assert await conn.fetchval("SELECT sex FROM patients WHERE patient_id = $1",
+                                   a.patient_id) == "male"
 
 
 async def test_refusal_erases_the_visit_and_the_patient(dbs):
@@ -2269,6 +2316,47 @@ def _zip_of(response):
     assert z.testzip() is None
     rows = list(__import__("csv").DictReader(io.StringIO(z.read("manifest.csv").decode())))
     return z, rows
+
+
+async def test_a_zip_of_a_list_holds_exactly_the_list_in_its_order(dbs, monkeypatch):
+    """2 Jan 2027: the owner's list of problem recordings, across days and doctors."""
+    import httpx
+    made = [await _bulk_recording(dbs, f"PLIST{n}", doc, day, n) for n, (doc, day) in enumerate(
+        [("DRLISTA", date(2026, 7, 1)), ("DRLISTB", date(2026, 7, 1)),
+         ("DRLISTA", date(2026, 7, 9)), ("DRLISTB", date(2026, 7, 9))])]
+    wanted = [made[3], made[0], made[2]]            # not made[1]; the newest is first
+    unknown = "01ZZZZZZZZZZZZZZZZZZZZZZZZ"
+
+    def worker(request):
+        body = _wav_for(json.loads(request.content)["expect"]["session_id"])
+        return httpx.Response(200, content=body, headers={"Content-Length": str(len(body))})
+
+    who, H = {"value": ""}, {"X-AIMS-Portal": "1"}
+    url = "/api/v2/dashboard/bulk/batches"
+    async with _bulk_app(dbs, monkeypatch, who, worker) as client:
+        await _researcher(client, who, "list@uni.example")
+        body = {"hospital_id": "HOSP003", "recordings": [*wanted, unknown, wanted[0]],
+                "size": 2, "contents": ["audio"]}
+        got = []
+        for no, expect in ((1, wanted[:2]), (2, wanted[2:])):
+            batch = (await client.post(url, json=body, headers=H)).json()
+            assert (batch["batch_no"], batch["files"], batch["selection_total"]) == (
+                no, len(expect), 3)
+            assert batch["not_available"] == [unknown]
+            z, rows = _zip_of(await client.get(batch["url"]))
+            assert [(r["session_id"], r["status"]) for r in rows] == [(x, "OK") for x in expect]
+            got += [z.read(r["file"]) for r in rows]
+        assert got == [_wav_for(x) for x in wanted]
+        assert (await client.post(url, json=body, headers=H)).status_code == 409      # all there
+        for bad in ([], ["x"], ["' OR 1=1 --"]):
+            assert (await client.post(url, json={**body, "recordings": bad}, headers=H)
+                    ).status_code == 400
+        assert (await client.post(url, json={**body, "recordings": [unknown]}, headers=H)
+                ).status_code == 404
+        # A researcher still names one of their hospitals, and days are needed without a list.
+        assert (await client.post(url, json={"recordings": wanted}, headers=H)).status_code == 403
+        assert (await client.post(url, json={"hospital_id": "HOSP003"}, headers=H)
+                ).status_code == 422
 
 
 async def test_batches_hand_out_a_selection_without_repeats_or_gaps(dbs, monkeypatch):
