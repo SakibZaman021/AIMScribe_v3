@@ -445,16 +445,15 @@ async def test_the_visits_list_refuses_like_the_other_endpoints(live):
 
 
 @postgres
-async def test_a_load_that_fails_reports_pending_not_stored(live):
+async def test_a_load_that_fails_reports_pending_not_stored(live, monkeypatch):
     """The reply never claims more than the tables hold."""
     p = _patient()
-    first = _visit(p, "2026-10-01", "10:00:00")
-    await live.post("patient_information", {**_api2_body(first),
-                                            "demographics": {"sex": "female"}})
-    # Now said to be male: the female table's key refuses the load (SRS-CRI-04).
+
+    async def refuse(*_):                                # SRS-CRI-04
+        raise RuntimeError("the database is away")
+    monkeypatch.setattr(live.dbs.clinical, "_load_patient_information", refuse)
     second = _visit(p, "2026-10-08", "10:00:00")
-    body = {**_api2_body(second, _previous(_visit(p, "2026-09-01", "09:00:00"))),
-            "demographics": {"sex": "male"}}
+    body = _api2_body(second, _previous(_visit(p, "2026-09-01", "09:00:00")))
     status, reply = await live.post("patient_information", body)
     assert status == 202
     assert reply["previous_visit"] == {"status": "PENDING"}

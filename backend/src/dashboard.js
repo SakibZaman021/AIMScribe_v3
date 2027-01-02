@@ -3193,7 +3193,8 @@ function pNote(received, filled, what) {
 }
 function demographicsBlock(v) {
   const d = v.demographics || {};
-  const fields = [["Sex", d.sex], ["Date of birth", d.date_of_birth], ["Age", d.age],
+  // 2 Jan 2027: this visit's own sex, as CMED sent it, not the patient's latest.
+  const fields = [["Sex", v.sex_sent || d.sex], ["Date of birth", d.date_of_birth], ["Age", d.age],
     ["Blood group", d.blood_group], ["Blood pressure", d.blood_pressure], ["Pulse", d.pulse],
     ["Temperature", d.temperature], ["Weight", d.weight], ["Height", d.height], ["SpO2", d.spo2]];
   const filled = fields.some(([, x]) => x);
@@ -3291,6 +3292,16 @@ async function downloadCsv(params, button, msg, path = "/api/v2/dashboard/clinic
   }
 }
 
+// 2 Jan 2027: CMED sent one patient as female on one visit and male on another.
+function sexCheckNote(c) {
+  if (!c) return "";
+  const days = c.visits.map((x) => x.visit_date || "an undated visit").join(", ");
+  const other = c.visits[0].sex;
+  return `<p class="pnote empty">Check this patient's sex: saved as ${esc(c.saved)}, but CMED sent `
+    + `${esc(other)} for ${c.visits.length === 1 ? "the visit" : "the visits"} of ${esc(days)}. `
+    + `Only CMED can say which is right.</p>`;
+}
+
 // The patient (and visit) on screen, for its download buttons.
 let SHOWN_PATIENT = null;
 async function loadPatient(ref, visit) {
@@ -3316,10 +3327,11 @@ async function loadPatient(ref, visit) {
       : `${d.visits.length} visit${d.visits.length === 1 ? "" : "s"}, newest first.`;
     const scope = visit ? "this visit" : "every visit of this patient";
     $("patientOut").innerHTML = `<section class="panel"><div class="head wrap"><h3>${esc(pt.patient_id || ref)}</h3>
-      <span class="tags">${tag("quiet", pt.cmed_clinic_code || "")}</span></div>
+      <span class="tags">${tag("quiet", pt.cmed_clinic_code || "")}${d.sex_check ? " " + tag("warn", "Check sex") : ""}</span></div>
       <div class="body">
+        ${sexCheckNote(d.sex_check)}
         <div class="pgrid">
-          ${pField("Sex", pt.sex)}${pField("Date of birth", pt.date_of_birth)}${pField("Age", pt.age)}
+          ${pField("Sex", d.sex_check ? "to be checked" : pt.sex)}${pField("Date of birth", pt.date_of_birth)}${pField("Age", pt.age)}
           ${pField("Blood group", pt.blood_group)}${pField("Visits", String(pt.visits || d.visits.length))}
           ${pField("First visit", pt.first_visit)}${pField("Last visit", pt.last_visit)}
         </div>

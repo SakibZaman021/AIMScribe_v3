@@ -82,6 +82,45 @@ async def test_a_researcher_sees_every_earlier_visit_newest_first(dbs, monkeypat
     assert (logged["actor"], logged["action"]) == ("rahat@uiu.example", "dashboard.patient")
 
 
+@pytest.mark.parametrize("second,marked", [("male", True), ("female", False)])
+async def test_a_patient_sent_with_two_sexes_is_marked(dbs, monkeypatch, second, marked):
+    """2 Jan 2027: each visit shows the sex CMED sent for it, and the patient is marked."""
+    import clinical_v4
+    import dashboard
+    import integrity
+    from confirmation import Visit
+    patient = f"P{uuid.uuid4().hex[:7]}"
+    _server(dbs)
+    try:
+        for n, sex in ((1, "female"), (2, second)):
+            day = f"2026-12-1{n + 1}"
+            five = {"visit_id": f"VIS-{patient}-{n}", "patient_id": patient,
+                    "doctor_id": "DR4290371", "hospital_id": "Susastho-Clinic-Test-1",
+                    "start_time": f"{day}T10:00:00+06:00", "date": day}
+            info = {**five, "demographics": {"sex": sex, "age": "36Y 1D"}}
+            await clinical_v4.file_message(
+                "patient_information", info, five["hospital_id"], five["visit_id"], patient,
+                clinical_v4.read("patient_information", info), "t")
+            rid, _, _ = await dbs.clinical.receive(
+                kind="patient_information", hospital_id="HOSP003", body=info,
+                visit=Visit(patient_id=patient, doctor_id=five["doctor_id"],
+                            cmed_hospital_id=five["hospital_id"],
+                            start_time=five["start_time"], visit_date=day),
+                body_sha256=integrity.sha256_bytes(integrity.canonical_json(info)))
+            assert await dbs.clinical.load(rid)
+        who = as_person(monkeypatch, "researcher")
+        found = await dashboard.patient_history(patient, who)
+        one = await dashboard.patient_history(patient, who, visit_id=f"VIS-{patient}-1")
+        elsewhere = await dashboard.patient_history(patient, who, scope=["ANOTHER_CLINIC"])
+    finally:
+        _unserve()
+    assert [v["sex_sent"] for v in found["visits"]] == [second, "female"]
+    expected = {"saved": "female",
+                "visits": [{"visit_date": "2026-12-13", "sex": "male"}]} if marked else None
+    assert found["sex_check"] == one["sex_check"] == expected
+    assert elsewhere["visits"] == [] and elsewhere["sex_check"] is None
+
+
 async def test_a_visit_id_finds_its_patient(dbs, monkeypatch):
     import dashboard
     patient = f"P{uuid.uuid4().hex[:7]}"
