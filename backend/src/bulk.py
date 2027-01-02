@@ -39,8 +39,13 @@ Limits (an admin has none of the first three):
 
     AIMS_BULK_HOURS          when a researcher may start one, clinic time
                              ("22:00-07:00"; empty: any time)
-    AIMS_BULK_BATCH_SIZE     the largest batch a researcher may ask for (200)
-    AIMS_BULK_DAILY_FILES    files a researcher may take in 24 hours (600)
+    AIMS_BULK_BATCH_SIZE     the largest ZIP batch a researcher may ask for (200)
+    (AIMS_BULK_DAILY_FILES   no longer used: 2 Jan 2027, the owner - a researcher
+                             decides how much of their own hospitals to take a day)
+
+2 Jan 2027: a resumable download (bulk_jobs.py) has no batch size at all: the
+page fetches every file of the selection one by one, in byte ranges, straight
+into a folder, and continues from the last byte after a pause or a cut.
     AIMS_BULK_ADMIN_BATCH_SIZE  the largest batch for an admin (1000)
     AIMS_BULK_AT_ONCE        batches running on the server at once (2)
     AIMS_BULK_STREAM_MBPS    each batch's speed, MB/s (10), so the clinics'
@@ -114,7 +119,8 @@ def limits_for(role: str) -> Limits:
     return Limits(
         batch_max=int(_number("AIMS_BULK_ADMIN_BATCH_SIZE" if admin else "AIMS_BULK_BATCH_SIZE",
                               1000 if admin else 200)),
-        daily_files=None if admin else int(_number("AIMS_BULK_DAILY_FILES", 600)),
+        # 2 Jan 2027 (the owner): no daily limit - the researcher decides.
+        daily_files=None,
         window=None if admin else hours(os.getenv("AIMS_BULK_HOURS", "")),
         at_once=int(_number("AIMS_BULK_AT_ONCE", 2)),
         stream_bytes_per_second=_number("AIMS_BULK_STREAM_MBPS", 10) * 1_000_000,
@@ -308,7 +314,8 @@ async def _tidy(conn) -> None:
            SET {_ENDED},
                reason = 'the download stopped part way (the browser closed, or the '
                         'server restarted)'
-         WHERE outcome = 'started' AND progress_at < now() - make_interval(secs => $1)
+         WHERE outcome = 'started' AND mode = 'zip'
+           AND progress_at < now() - make_interval(secs => $1)
     """, STALE.total_seconds())
 
 
@@ -317,7 +324,7 @@ async def _used_today(conn, email: str) -> Tuple[int, Optional[datetime]]:
     row = await conn.fetchrow("""
         SELECT count(DISTINCT (bf.session_id, bf.part_no)) AS used, min(b.started_at) AS oldest
           FROM portal_batches b JOIN portal_batch_files bf ON bf.batch_id = b.id
-         WHERE b.email = $1 AND b.started_at > now() - interval '1 day'
+         WHERE b.email = $1 AND b.started_at > now() - interval '1 day' AND b.mode = 'zip'
     """, email)
     return int(row["used"] or 0), row["oldest"]
 
@@ -326,7 +333,7 @@ async def _running(conn, *, email: Optional[str] = None,
                    other_than: Optional[int] = None) -> int:
     return int(await conn.fetchval("""
         SELECT count(*) FROM portal_batches
-         WHERE outcome = 'started' AND ($1::text IS NULL OR email = $1)
+         WHERE outcome = 'started' AND mode = 'zip' AND ($1::text IS NULL OR email = $1)
            AND ($2::bigint IS NULL OR id <> $2)
     """, email, other_than))
 
@@ -413,12 +420,14 @@ async def preview(request: Request,
         used, oldest = await _used_today(conn, person.email)
         running = await conn.fetchrow("""
             SELECT * FROM portal_batches WHERE email = $1 AND outcome = 'started'
+               AND mode = 'zip'
              ORDER BY id DESC LIMIT 1
         """, person.email)
         # A batch prepared and never started is replaced by the next one asked for.
         batches_before = int(await conn.fetchval("""
             SELECT count(*) FROM portal_batches
              WHERE email = $1 AND selection_key = $2 AND outcome NOT IN ('abandoned', 'ready')
+               AND mode = 'zip'
         """, person.email, sel.key))
 
     wanted = set(sel.doctors) if sel.doctors else None
@@ -553,7 +562,7 @@ async def create_batch(body: BatchRequest, request: Request):
             # A batch asked for and never started is replaced by this one.
             await conn.execute("""
                 UPDATE portal_batches SET outcome = 'abandoned', finished_at = now()
-                 WHERE email = $1 AND outcome = 'ready'
+                 WHERE email = $1 AND outcome = 'ready' AND mode = 'zip'
             """, person.email)
             if lim.daily_files is not None:
                 used, oldest = await _used_today(conn, person.email)
@@ -582,6 +591,7 @@ async def create_batch(body: BatchRequest, request: Request):
             batch_no = int(await conn.fetchval("""
                 SELECT count(*) FROM portal_batches
                  WHERE email = $1 AND selection_key = $2 AND outcome <> 'abandoned'
+                   AND mode = 'zip'
             """, person.email, key)) + 1
             batch = await conn.fetchrow("""
                 INSERT INTO portal_batches
@@ -624,7 +634,7 @@ async def list_batches(request: Request, everyone: bool = False, limit: int = 30
         await _tidy(conn)
         rows = await conn.fetch("""
             SELECT * FROM portal_batches
-             WHERE ($1 OR email = $2) AND outcome <> 'abandoned'
+             WHERE ($1 OR email = $2) AND outcome <> 'abandoned' AND mode = 'zip'
              ORDER BY id DESC LIMIT $3
         """, everyone, person.email, limit)
     return {"batches": [_batch_json(r) for r in rows]}
@@ -771,17 +781,23 @@ class _Pace:
             await asyncio.sleep(ahead)
 
 
+def _expect_of(f: Dict[str, Any], kind: str = "audio") -> Dict[str, Any]:
+    """What the archive worker checks a copy's sealed header against."""
+    expect: Dict[str, Any] = {
+        "session_id": f["session_id"], "kind": kind,
+        "stem_sha256": hashlib.sha256(f["stem"].encode("utf-8")).hexdigest()}
+    if f["part_no"]:
+        expect["part_no"] = f["part_no"]
+    return expect
+
+
 async def _open_copy(f: Dict[str, Any], kind: str = "audio"):
     """The archive worker's answer for one file - the audio or (058) the
     prescription JSON - waiting while it is busy."""
     store = api_v2._copy_bucket(kind)
     key = f["object_key"] if kind == "audio" else f["json_key"]
     plain = f["plain_sha256"] if kind == "audio" else f["json_sha256"]
-    expect: Dict[str, Any] = {
-        "session_id": f["session_id"], "kind": kind,
-        "stem_sha256": hashlib.sha256(f["stem"].encode("utf-8")).hexdigest()}
-    if f["part_no"]:
-        expect["part_no"] = f["part_no"]
+    expect = _expect_of(f, kind)
     last = "the archive worker was busy"
     for _ in range(BUSY_TRIES):
         link = await asyncio.get_event_loop().run_in_executor(
@@ -843,7 +859,7 @@ async def _may_start(conn, person: portal.Person, batch_id: int, lim: Limits):
     """The batch, if this person may start downloading it now; else _Refused, saying why."""
     await _tidy(conn)
     batch, files = await _load_batch(conn, batch_id)
-    if batch is None or batch["email"] != person.email:
+    if batch is None or batch["email"] != person.email or _get(batch, "mode", "zip") != "zip":
         raise downloads._Refused(404, "No such batch of yours.")
     # 049: asked again at every start - a batch made before the rule, or a
     # hospital no longer assigned, is refused here.

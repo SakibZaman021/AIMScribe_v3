@@ -2619,7 +2619,7 @@ async def test_the_data_and_lab_page_shows_each_step_of_a_researchers_hospital(d
     _unserve()
 
 
-async def test_batch_hours_daily_limit_and_a_stopped_batch(dbs, monkeypatch):
+async def test_batch_hours_no_daily_limit_and_a_stopped_batch(dbs, monkeypatch):
     import httpx
     day = date(2026, 8, 5)
     made = [await _bulk_recording(dbs, f"PLIM{n}", "DRLIMIT", day, n) for n in range(4)]
@@ -2643,18 +2643,19 @@ async def test_batch_hours_daily_limit_and_a_stopped_batch(dbs, monkeypatch):
         assert (await client.get("/api/v2/dashboard/bulk/preview", params=sel)
                 ).json()["limits"]["window"]["open"] is False
 
-        # Any time, but 2 files a day.
+        # Any time, and no daily limit (2 Jan 2027, the owner): the old setting
+        # no longer holds anyone back; batches of 2.
         monkeypatch.setenv("AIMS_BULK_HOURS", "")
-        monkeypatch.setenv("AIMS_BULK_DAILY_FILES", "2")
+        monkeypatch.setenv("AIMS_BULK_DAILY_FILES", "1")
+        monkeypatch.setenv("AIMS_BULK_BATCH_SIZE", "2")
         batch = (await client.post("/api/v2/dashboard/bulk/batches", json=sel, headers=H)).json()
         assert batch["files"] == 2
         _zip_of(await client.get(batch["url"]))
-        limited = await client.post("/api/v2/dashboard/bulk/batches", json=sel, headers=H)
-        assert limited.status_code == 429 and "limit of 2" in limited.json()["detail"]
+        view = (await client.get("/api/v2/dashboard/bulk/preview", params=sel)).json()
+        assert view["limits"]["daily_files"] is None and view["next"]["files"] == 2
 
         # A batch whose download stopped part way: not running any more, and
         # its files are left for the next batch.
-        monkeypatch.setenv("AIMS_BULK_DAILY_FILES", "100")
         stuck = (await client.post("/api/v2/dashboard/bulk/batches", json=sel, headers=H)).json()
         async with dbs.rec.acquire() as conn:
             await conn.execute("UPDATE portal_batches SET outcome = 'started', started_at = now(), "

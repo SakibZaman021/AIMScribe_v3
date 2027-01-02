@@ -401,9 +401,11 @@
           </div>
           <div id="bSummary" class="bsum" role="status"></div>
           <div class="bgo">
-            <button type="button" class="primary" id="bGo" disabled>Download next batch</button>
+            <button type="button" class="primary" id="bFolder" disabled hidden>Download all left into a folder</button>
+            <button type="button" class="ghost" id="bGo" disabled>Download next batch</button>
             <span id="bMsg" class="hint" role="status"></span>
           </div>
+          <p class="hint" id="bFolderNote"></p>
           <details class="blist" id="bListBox">
             <summary>Download a list of recordings as one ZIP</summary>
             <label class="field col"><span>Recording IDs, copied from a spreadsheet column, most important first</span>
@@ -413,6 +415,22 @@
               <span id="bListMsg" class="hint" role="status">The number per batch and the kinds of file above apply.</span>
             </div>
           </details>
+        </div>
+      </section>
+      <section class="panel" aria-labelledby="h-bjob" id="bjPanel" hidden>
+        <div class="head wrap"><h3 id="h-bjob">Downloads into a folder</h3>
+          <button type="button" class="q" aria-label="About folder downloads" data-tip="Every file of the selection you do not have yet goes straight into the folder you choose, laid out like the archive: clinic / doctor / day / visit. Two files at a time, in pieces; Pause stops at once and Continue picks up from the last byte written, also after the network drops or the browser is closed. Each file counts as downloaded only when it matches the fingerprint kept when it was archived. A file that fails five times is set aside with its reason; try those again at any time. No daily limit.">?</button>
+          <span class="hint" id="bjHint" role="status"></span></div>
+        <div class="body bulk">
+          <div id="bjNow" class="bsum" role="status" aria-live="polite"></div>
+          <div class="bgo" id="bjControls" hidden>
+            <button type="button" class="ghost" id="bjPause">Pause</button>
+            <button type="button" class="primary" id="bjResume">Continue</button>
+            <button type="button" class="ghost" id="bjRetry" hidden>Try the set-aside files again</button>
+            <button type="button" class="ghost" id="bjStop">Stop this download</button>
+          </div>
+          <div class="scroll short" id="bjAside"></div>
+          <div class="scroll short" id="bjList"></div>
         </div>
       </section>
       <section class="panel" aria-labelledby="h-lrecs" id="labRecsPanel" hidden>

@@ -292,6 +292,9 @@ app.include_router(downloads.router)
 # Many at once: numbered batches of a selection, one ZIP each (bulk.py).
 import bulk  # noqa: E402
 app.include_router(bulk.router)
+# 2 Jan 2027: resumable downloads into a folder, no batch size (bulk_jobs.py).
+import bulk_jobs  # noqa: E402
+app.include_router(bulk_jobs.router)
 # The Data & Lab page: what reached the lab and came back (datalab.py, 2 Dec 2026).
 import datalab  # noqa: E402
 app.include_router(datalab.router)
