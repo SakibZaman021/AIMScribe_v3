@@ -3569,11 +3569,12 @@ function bjDraw() {
   $("bjPause").hidden = !live;
   $("bjResume").hidden = live || run.state === "done" || (run.state === "aside" && !run.queue.length);
   $("bjRetry").hidden = !run.aside.length;
-  $("bjRetry").textContent = `Try the ${num(run.aside.length)} set-aside files again`;
+  $("bjRetry").textContent = run.aside.length === 1 ? "Try the set-aside file again"
+    : `Try the ${num(run.aside.length)} set-aside files again`;
   $("bjStop").hidden = run.state === "done";
   $("bjAside").innerHTML = run.aside.length ? `<table><thead><tr><th>Set aside</th><th class="num">Tries</th><th>Last error</th></tr></thead><tbody>`
     + run.aside.slice(0, 50).map((it) => `<tr>${td("Set aside", esc(it.path), "wrap")}`
-      + `${td("Tries", num(it.a), "num")}${td("Last error", esc(it.e || ""), "wrap bjwhy")}</tr>`).join("")
+      + `${td("Tries", num(it.a), "num")}${td("Last error", esc(it.e || ""), "bjwhy")}</tr>`).join("")
     + `</tbody></table>` + (run.aside.length > 50 ? `<p class="hint">and ${num(run.aside.length - 50)} more</p>` : "") : "";
   drawJobs();
 }

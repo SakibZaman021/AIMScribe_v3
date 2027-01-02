@@ -417,7 +417,7 @@ dialog::backdrop { background: rgba(8, 10, 12, .55); }
 .bnums .bad b { color: var(--bad-ink); }
 #bjNow p { margin: 0; }
 #bjAside:empty, #bjList:empty { display: none; }
-#bjAside td.bjwhy { white-space: normal; color: var(--bad-ink); }
+#bjAside td.bjwhy { white-space: normal; overflow-wrap: break-word; color: var(--bad-ink); min-width: 14em; }
 #bjAside td.wrap, #bjList td.wrap { white-space: normal; word-break: break-all; }
 #bFolderNote { margin: -6px 0 0; }
 
