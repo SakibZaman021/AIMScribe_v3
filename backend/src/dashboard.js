@@ -3386,6 +3386,7 @@ const LAB_STEP = {
   queued: ["warn", "Queued"], old: ["quiet", "Old · goes at night"], failed: ["bad", "Failed"],
   archiving: ["quiet", "Being archived"], not_confirmed: ["warn", "Not confirmed by CMED"],
   skipped: ["quiet", "Not sent: no sound or 2 min or shorter"],
+  approval: ["warn", "Waiting for the lab's approval"],
 };
 let LR_STATE = "all";
 let LR_OFFSET = 0;
