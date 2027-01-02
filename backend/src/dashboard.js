@@ -2990,6 +2990,7 @@ async function loadBulk() {
     $("bGo").disabled = true;
   }
   loadBatches();
+  loadJobs();
 }
 
 function drawBulk(d) {
@@ -3042,9 +3043,21 @@ function drawBulk(d) {
       + (bulkContents().includes("audio") ? ` · about ${size(d.next.bytes)}` : "")
     : "Download next batch";
   $("bMsg").textContent = reason;
-  $("bulkHint").textContent = lim.daily_files != null
-    ? `Today: ${num(lim.used_today)} of ${num(lim.daily_files)} files` + (lim.window && lim.window.hours ? ` · open ${lim.window.hours}` : "")
-    : "Admin: no daily limit, any time";
+  // 2 Jan 2027: no daily limit for anyone; researchers keep the download hours.
+  $("bulkHint").textContent = lim.window && lim.window.hours
+    ? `No daily limit · downloads run ${lim.window.hours}, clinic time`
+    : "No daily limit, any time";
+
+  // The folder download: everything left, in one go, resumable.
+  const f = $("bFolder");
+  f.hidden = !FOLDER_OK;
+  f.disabled = !d.remaining || !bulkContents().length || (lim.left_today === 0);
+  f.textContent = d.remaining
+    ? `Download all ${num(d.remaining)} left into a folder` + (bulkContents().includes("audio") ? ` · about ${size(d.bytes_remaining)}` : "")
+    : "Download all left into a folder";
+  $("bFolderNote").textContent = FOLDER_OK
+    ? "Resumable: pause any time; a lost network or a closed browser continues from the last byte."
+    : "To download everything into a folder, resumable, open the dashboard in Chrome or Edge.";
 }
 
 $("bDoctors").addEventListener("click", (e) => {
@@ -3161,6 +3174,527 @@ $("bBatches").addEventListener("click", (e) => {
   startZip({ id: b.dataset.again }).finally(() => { b.disabled = false; });
 });
 $("bEveryone").addEventListener("change", loadBatches);
+
+/* ============================================================
+   2 Jan 2027: download into a folder (bulk_jobs.py). Every file of the
+   selection this person does not have yet - no batch size, no daily limit -
+   fetched in pieces straight into a folder they chose. A pause, a lost
+   network or a closed browser continues from the last byte written; each
+   file counts only once its SHA-256 is the fingerprint kept at archiving.
+   Chrome and Edge (the File System Access API); other browsers keep the ZIPs.
+   ============================================================ */
+const FOLDER_OK = typeof window.showDirectoryPicker === "function";
+const BJ_PIECE = 16 * 1024 * 1024;          // at most what one answer carries (PIECE_MAX)
+const BJ_AT_ONCE = 2;                        // files at a time
+const BJ_WAIT = [10, 30, 120, 300, 600];     // seconds before the 2nd, 3rd, ... try
+let BJ = null;                               // the download running in this page
+let BJ_JOBS = [];
+
+/* SHA-256 fed piece by piece, so a file of any size is checked without
+   holding it in memory (crypto.subtle only takes the whole file at once). */
+const SHA_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]);
+class Sha256 {
+  constructor() {
+    this.h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                              0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+    this.buf = new Uint8Array(64); this.n = 0; this.len = 0; this.w = new Uint32Array(64);
+  }
+  update(data) {
+    let i = 0;
+    this.len += data.length;
+    if (this.n) {
+      const take = Math.min(64 - this.n, data.length);
+      this.buf.set(data.subarray(0, take), this.n);
+      this.n += take; i = take;
+      if (this.n === 64) { this.block(this.buf, 0); this.n = 0; }
+    }
+    for (; i + 64 <= data.length; i += 64) this.block(data, i);
+    if (i < data.length) { this.buf.set(data.subarray(i), 0); this.n = data.length - i; }
+  }
+  block(d, o) {
+    const w = this.w, h = this.h;
+    for (let t = 0; t < 16; t++) {
+      const j = o + 4 * t;
+      w[t] = (d[j] << 24) | (d[j + 1] << 16) | (d[j + 2] << 8) | d[j + 3];
+    }
+    for (let t = 16; t < 64; t++) {
+      const x = w[t - 15], y = w[t - 2];
+      const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+      const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+      w[t] = (w[t - 16] + s0 + w[t - 7] + s1) | 0;
+    }
+    let a = h[0], b = h[1], c = h[2], e4 = h[3], e = h[4], f = h[5], g = h[6], k = h[7];
+    for (let t = 0; t < 64; t++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const t1 = (k + S1 + ((e & f) ^ (~e & g)) + SHA_K[t] + w[t]) | 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const t2 = (S0 + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+      k = g; g = f; f = e; e = (e4 + t1) | 0; e4 = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += e4; h[4] += e; h[5] += f; h[6] += g; h[7] += k;
+  }
+  hex() {
+    const bits = this.len * 8;
+    const padLen = this.n < 56 ? 56 - this.n : 120 - this.n;
+    const pad = new Uint8Array(padLen + 8);
+    pad[0] = 0x80;
+    const hi = Math.floor(bits / 4294967296), lo = bits >>> 0;
+    [hi >>> 24, hi >>> 16, hi >>> 8, hi, lo >>> 24, lo >>> 16, lo >>> 8, lo].forEach((v, i) => { pad[padLen + i] = v & 255; });
+    this.update(pad);
+    return Array.from(this.h, (v) => v.toString(16).padStart(8, "0")).join("");
+  }
+}
+
+/* Where each download's folder is kept, so Continue finds it after a reload. */
+function bjStore(mode, use) {
+  return new Promise((ok, no) => {
+    const open = indexedDB.open("aimscribe-downloads", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("folders");
+    open.onerror = () => no(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction("folders", mode);
+      const req = use(tx.objectStore("folders"));
+      tx.oncomplete = () => { db.close(); ok(req ? req.result : undefined); };
+      tx.onerror = () => { db.close(); no(tx.error); };
+    };
+  });
+}
+const bjKeepFolder = (id, dir) => bjStore("readwrite", (s) => s.put(dir, `job-${id}`)).catch(() => {});
+const bjFolderOf = (id) => bjStore("readonly", (s) => s.get(`job-${id}`)).catch(() => null);
+
+class BjStop extends Error {
+  constructor(kind, message, extra) { super(message || kind); this.kind = kind; this.extra = extra || {}; }
+}
+
+async function bjPost(path, body) {
+  const r = await fetch(`/api/v2/dashboard/bulk${path}`, {
+    method: "POST", headers: { ...portalHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}), cache: "no-store" });
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401) throw new BjStop("signedout", "You are signed out. Sign in again, then press Continue.");
+  if (r.status === 410) throw new BjStop("gone", data.detail || "no longer part of this download");
+  if (!r.ok) throw new BjStop(r.status >= 500 || r.status === 429 ? "retry" : "refused",
+                              data.detail || `Server error ${r.status}`);
+  return data;
+}
+
+async function bjHttp(r) {
+  const data = await r.json().catch(() => ({}));
+  const said = data.detail || `the server answered ${r.status}`;
+  if (r.status === 401) return new BjStop("signedout", "You are signed out. Sign in again, then press Continue.");
+  if (r.status === 423) return new BjStop("hours", said, data.window || {});
+  if (r.status === 429) return new BjStop("busy", said);
+  if (r.status === 410) return new BjStop("gone", said);
+  if (r.status === 403 || r.status === 404) return new BjStop("refused", said);
+  return new BjStop("retry", said);
+}
+
+function bjNet(err) {
+  if (err instanceof BjStop) return err;
+  if (err && err.name === "AbortError") return new BjStop("paused");
+  if (!navigator.onLine) return new BjStop("offline");
+  return new BjStop("retry", `the connection broke (${err && err.message ? err.message : "network"})`);
+}
+
+async function bjFile(dir, path, create) {
+  const parts = path.split("/");
+  let d = dir;
+  for (const p of parts.slice(0, -1)) d = await d.getDirectoryHandle(p, { create });
+  return d.getFileHandle(parts[parts.length - 1], { create });
+}
+
+async function bjEmpty(fh) {
+  const w = await fh.createWritable({ keepExistingData: false });
+  await w.close();
+}
+
+async function bjSum(fh) {
+  const sha = new Sha256();
+  const reader = (await fh.getFile()).stream().getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    sha.update(value);
+  }
+  return sha.hex();
+}
+
+/* One file: from the byte already in the folder to its end, then its check. */
+async function bjOne(run, it) {
+  const fh = await bjFile(run.dir, it.path, true);
+  let have = (await fh.getFile()).size;
+  if (it.k !== "audio" && have) { await bjEmpty(fh); have = 0; }   // a few KB: whole again
+  const url = `/api/v2/dashboard/bulk/jobs/${run.id}/files/${it.p}/${it.k}`;
+  let total = null;
+  it.have = have;
+  for (;;) {
+    if (run.state !== "running") throw new BjStop("paused");
+    const ctl = new AbortController();
+    it.ctl = ctl;
+    let r;
+    try {
+      r = await fetch(url, { headers: { Range: `bytes=${have}-${have + BJ_PIECE - 1}` },
+                             signal: ctl.signal, cache: "no-store", credentials: "same-origin" });
+    } catch (err) { throw bjNet(err); }
+    if (r.status === 416) {
+      total = Number((r.headers.get("content-range") || "").split("/")[1]);
+      if (total && total === have) break;                   // already whole in the folder
+      await bjEmpty(fh); have = 0; it.have = 0;             // longer than the file: again
+      continue;
+    }
+    if (r.status !== 206) throw await bjHttp(r);
+    const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(r.headers.get("content-range") || "");
+    if (!m || Number(m[1]) !== have) throw new BjStop("retry", "the server answered another part of the file");
+    total = Number(m[3]);
+    it.total = total;
+    const before = have;
+    // Written into a copy the browser swaps in on close: closed after every
+    // piece, and when a piece breaks off, so what arrived is kept.
+    const w = await fh.createWritable({ keepExistingData: true });
+    try {
+      await w.seek(have);
+      const reader = r.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        await w.write(value);
+        have += value.length;
+        it.have = have;
+        bjMoved(run, value.length);
+      }
+    } catch (err) {
+      await w.close().catch(() => {});
+      throw bjNet(err);
+    }
+    await w.close();
+    if (have >= total) break;
+    if (have === before) throw new BjStop("retry", "the server sent nothing");
+  }
+  it.checking = true;
+  bjDraw();
+  const sum = await bjSum(fh);
+  it.checking = false;
+  const ans = await bjPost(`/jobs/${run.id}/files/${it.p}/${it.k}/done`, { sha256: sum, bytes: have });
+  if (ans.job) run.job = ans.job;
+  if (!ans.ok) {
+    await bjEmpty(fh).catch(() => {});
+    throw new BjStop("mismatch", "the file written did not match its fingerprint", ans);
+  }
+  it.o = "sent";
+  it.b = have;
+}
+
+function bjMoved(run, n) {
+  const now = Date.now();
+  run.samples.push([now, n]);
+  while (run.samples.length && run.samples[0][0] < now - 15000) run.samples.shift();
+  if (now - run.drawn > 700) bjDraw();
+}
+
+function bjNext(run) {
+  const now = Date.now();
+  return run.queue.find((it) => !run.busy.has(it) && (it.after || 0) <= now);
+}
+
+async function bjTrouble(run, it, err) {
+  const e = bjNet(err);
+  if (e.kind === "paused") return;
+  if (e.kind === "offline") { bjHold(run, "offline"); return; }
+  if (e.kind === "busy") { it.after = Date.now() + 5000; return; }
+  if (e.kind === "signedout" || e.kind === "refused") { run.message = e.message; bjHold(run, "stopped"); return; }
+  if (e.kind === "hours") {
+    const mins = Number(e.extra.opens_in_minutes || 0);
+    run.message = e.message;
+    bjHold(run, "hours");
+    clearTimeout(run.hoursTimer);
+    run.hoursTimer = setTimeout(() => { if (BJ === run && run.state === "hours") bjGo(run); },
+                                (mins * 60 + 30) * 1000);
+    return;
+  }
+  let outcome = "waiting", attempts = (it.a || 0) + 1;
+  if (e.kind === "mismatch") {
+    outcome = e.extra.outcome; attempts = e.extra.attempts;   // counted by the server
+  } else {
+    try {
+      const ans = await bjPost(`/jobs/${run.id}/files/${it.p}/${it.k}/failed`,
+                               { error: e.message, gave_up: e.kind === "gone" });
+      outcome = ans.outcome; attempts = ans.attempts || attempts;
+    } catch (again) {
+      it.after = Date.now() + 10000;        // not even the note arrived: the network
+      return;
+    }
+  }
+  it.a = attempts;
+  it.e = e.message;
+  if (outcome === "sent") { it.o = "sent"; bjDrop(run, it); return; }
+  if (outcome === "failed") { it.o = "failed"; bjDrop(run, it); run.aside.push(it); return; }
+  it.after = Date.now() + BJ_WAIT[Math.min(attempts, BJ_WAIT.length) - 1] * 1000;
+}
+
+function bjDrop(run, it) { run.queue = run.queue.filter((x) => x !== it); }
+
+async function bjWorker(run) {
+  while (BJ === run && run.state === "running") {
+    const it = bjNext(run);
+    if (!it) {
+      if (!run.queue.length && !run.busy.size) { bjFinished(run); return; }
+      await new Promise((ok) => setTimeout(ok, 1000));
+      continue;
+    }
+    run.busy.add(it);
+    try {
+      await bjOne(run, it);
+      bjDrop(run, it);
+    } catch (err) {
+      await bjTrouble(run, it, err);
+    } finally {
+      run.busy.delete(it);
+      it.ctl = null;
+      bjDraw();
+    }
+  }
+}
+
+function bjGo(run) {
+  if (BJ !== run) return;
+  run.state = "running";
+  run.message = "";
+  run.queue.forEach((it) => { if (it.after && it.after > Date.now() + 10000) it.after = 0; });
+  for (let n = run.workers; n < BJ_AT_ONCE; n++) {
+    run.workers += 1;
+    bjWorker(run).finally(() => { run.workers -= 1; });
+  }
+  bjDraw();
+}
+
+function bjHold(run, state) {
+  run.state = state;
+  run.busy.forEach((it) => { if (it.ctl) it.ctl.abort(); });
+  bjDraw();
+}
+
+function bjFinished(run) {
+  if (run.state !== "running") return;
+  run.state = run.aside.length ? "aside" : "done";
+  bjDraw();
+  bulkSoon(500);
+  loadJobs();
+}
+
+async function bjStart(id, dir) {
+  if (BJ) {                                  // one download writes at a time, never two
+    const old = BJ;
+    clearTimeout(old.hoursTimer);
+    bjHold(old, "paused");
+    BJ = null;
+    for (let n = 0; n < 100 && old.busy.size; n++) await new Promise((ok) => setTimeout(ok, 100));
+  }
+  const d = await bulkCall("GET", `/jobs/${encodeURIComponent(id)}`, {});
+  const items = d.items.map((x) => ({ ...x }));
+  const run = {
+    id, dir, job: d, items, state: "paused", message: "", workers: 0, samples: [], drawn: 0,
+    giveUp: d.give_up_after || 5,
+    busy: new Set(), hoursTimer: 0,
+    queue: items.filter((x) => x.o === "waiting" && !x.gone),
+    aside: items.filter((x) => x.o === "failed" || (x.gone && x.o !== "sent")),
+  };
+  run.aside.forEach((x) => { if (x.gone && !x.e) x.e = "no longer as it was when this download was made"; });
+  BJ = run;
+  bjGo(run);
+}
+
+/* ---- what the page shows ---- */
+function bjNumbers(run) {
+  const all = run.items.length;
+  const sent = run.items.filter((x) => x.o === "sent").length;
+  const doneBytes = run.items.reduce((s, x) => s + (x.o === "sent" ? Number(x.b || 0) : Number(x.have || 0)), 0);
+  const totalBytes = run.items.reduce((s, x) => s + Number(x.b || x.total || x.est || 0), 0);
+  const span = run.samples.length ? (Date.now() - run.samples[0][0]) / 1000 : 0;
+  const speed = span > 2 ? run.samples.reduce((s, x) => s + x[1], 0) / span : 0;
+  const left = Math.max(0, totalBytes - doneBytes);
+  return { all, sent, doneBytes, totalBytes, speed, eta: speed > 0 ? left / speed : null };
+}
+
+function bjClock(seconds) {
+  if (seconds == null || !isFinite(seconds)) return "–";
+  const m = Math.round(seconds / 60);
+  if (m < 1) return "under a minute";
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+
+const BJ_SAID = {
+  running: ["info", "Downloading"], paused: ["quiet", "Paused"],
+  offline: ["warn", "No network: continues by itself when it is back"],
+  hours: ["warn", "Waiting for the download hours"], stopped: ["bad", "Stopped"],
+  aside: ["warn", "Finished, some files set aside"], done: ["good", "All files are in the folder"],
+};
+
+function bjDraw() {
+  const run = BJ;
+  const box = $("bjNow");
+  if (!box) return;
+  if (run) run.drawn = Date.now();
+  if (!run) { box.innerHTML = ""; $("bjControls").hidden = true; drawJobs(); return; }
+  const n = bjNumbers(run);
+  const pct = n.totalBytes ? Math.min(100, Math.round((n.doneBytes / n.totalBytes) * 100)) : 0;
+  const said = BJ_SAID[run.state] || ["quiet", run.state];
+  const now = Array.from(run.busy).map((it) => `<span>${esc(it.path.split("/").pop())}`
+    + (it.checking ? " · checking" : it.total ? ` · ${Math.round((it.have / it.total) * 100)}%` : "") + `</span>`).join("");
+  box.innerHTML = `<div class="bjhead">${tag(said[0], said[1])}`
+      + `<span class="hint">${esc(clinicName(run.job.hospital_id) || run.job.hospital_id || "")} · `
+      + `${esc(shortDay(run.job.from))}${run.job.to !== run.job.from ? ` – ${esc(shortDay(run.job.to))}` : ""}`
+      + ` · into the folder “${esc(run.dir.name)}”</span></div>`
+    + `<div class="bnums">`
+    + `<div class="good"><b>${num(n.sent)}</b><small>of ${num(n.all)} files in the folder, checked</small></div>`
+    + `<div><b>${size(n.doneBytes)}</b><small>of about ${size(n.totalBytes)}</small></div>`
+    + `<div class="info"><b>${run.state === "running" && n.speed ? `${(n.speed / 1e6).toFixed(1)} MB/s` : "–"}</b><small>speed</small></div>`
+    + `<div><b>${run.state === "running" ? esc(bjClock(n.eta)) : "–"}</b><small>time left, about</small></div>`
+    + `<div class="${run.aside.length ? "bad" : ""}"><b>${num(run.aside.length)}</b><small>set aside after ${run.giveUp} tries</small></div>`
+    + `</div><div class="meter" title="${pct}%"><i data-pct="${pct}"></i></div>`
+    + (now ? `<div class="bdays">${now}</div>` : "")
+    + (run.message ? `<p class="hint">${esc(run.message)}</p>` : "")
+    + (run.state === "done" ? `<p class="hint">Every file passed its check against the fingerprint kept when it was archived.</p>` : "");
+  box.querySelectorAll(".meter i").forEach((bar) => { bar.style.width = `${bar.dataset.pct}%`; });
+  $("bjControls").hidden = false;
+  const live = ["running", "offline", "hours"].includes(run.state);
+  $("bjPause").hidden = !live;
+  $("bjResume").hidden = live || run.state === "done" || (run.state === "aside" && !run.queue.length);
+  $("bjRetry").hidden = !run.aside.length;
+  $("bjRetry").textContent = `Try the ${num(run.aside.length)} set-aside files again`;
+  $("bjStop").hidden = run.state === "done";
+  $("bjAside").innerHTML = run.aside.length ? `<table><thead><tr><th>Set aside</th><th class="num">Tries</th><th>Last error</th></tr></thead><tbody>`
+    + run.aside.slice(0, 50).map((it) => `<tr>${td("Set aside", esc(it.path), "wrap")}`
+      + `${td("Tries", num(it.a), "num")}${td("Last error", esc(it.e || ""), "wrap bjwhy")}</tr>`).join("")
+    + `</tbody></table>` + (run.aside.length > 50 ? `<p class="hint">and ${num(run.aside.length - 50)} more</p>` : "") : "";
+  drawJobs();
+}
+
+async function loadJobs() {
+  if (!PORTAL || $("bjPanel").hidden) return;
+  try {
+    const d = await bulkCall("GET", "/jobs", {});
+    BJ_JOBS = d.jobs || [];
+  } catch (err) { BJ_JOBS = []; }
+  drawJobs();
+}
+
+function drawJobs() {
+  const list = BJ_JOBS.filter((j) => !BJ || j.id !== BJ.id);
+  $("bjList").innerHTML = list.length ? `<table><thead><tr><th>Download</th><th class="num">Files</th><th>Made</th><th>Status</th><th></th></tr></thead><tbody>`
+    + list.map((j) => {
+      const f = j.files || {};
+      const days = j.from === j.to ? shortDay(j.from) : `${shortDay(j.from)} – ${shortDay(j.to)}`;
+      const status = j.outcome === "completed" ? tag("good", "Done")
+        : f.failed ? tag("warn", `${num(f.failed)} set aside`) : tag("quiet", "Paused");
+      const act = j.outcome === "started"
+        ? `<button type="button" class="chip" data-job="${j.id}">Continue</button>` : "";
+      return `<tr>${td("Download", `${esc(clinicName(j.hospital_id) || j.hospital_id)}<span class="sub2">${esc(days)}</span>`)}`
+        + td("Files", `${num(f.sent)} of ${num(f.total)}`, "num")
+        + td("Made", esc(when(j.created_at))) + td("Status", status) + td("", act) + `</tr>`;
+    }).join("") + `</tbody></table>`
+    : (BJ ? "" : empty("No folder downloads yet", FOLDER_OK
+        ? "Choose a selection above, then Download all left into a folder."
+        : "This browser cannot write into a folder. Open the dashboard in Chrome or Edge, or use the ZIP batches.", true));
+}
+
+/* The folder: picked first, while the click still counts as the person's. */
+async function bjPick() {
+  return window.showDirectoryPicker({ id: "aimscribe-downloads", mode: "readwrite", startIn: "downloads" });
+}
+
+async function bjAllowed(dir) {
+  const opts = { mode: "readwrite" };
+  if ((await dir.queryPermission(opts)) === "granted") return true;
+  return (await dir.requestPermission(opts)) === "granted";
+}
+
+$("bFolder").addEventListener("click", async () => {
+  const b = $("bFolder");
+  if (!FOLDER_OK) return;
+  let dir;
+  try { dir = await bjPick(); } catch (err) { return; }     // the person closed the picker
+  b.disabled = true;
+  $("bMsg").textContent = "Listing the files…";
+  try {
+    const s = bulkSelection();
+    const job = await bulkCall("POST", "/jobs", null, {
+      hospital_id: s.hospital_id || null, from: s.from, to: s.to, doctors: BULK_DOCTORS,
+      contents: bulkContents(), lab_only: $("bLabOnly").checked });
+    await bjKeepFolder(job.id, dir);
+    $("bMsg").textContent = job.added
+      ? `${num(job.added)} recordings added to the download. Files already in the folder are checked, not downloaded again.`
+      : "Nothing new: continuing the download already made for this selection.";
+    await bjStart(job.id, dir);
+    $("bjPanel").scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (err) {
+    $("bMsg").textContent = `Not started: ${err.message}`;
+  } finally {
+    b.disabled = false;
+    loadJobs();
+  }
+});
+
+$("bjList").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-job]");
+  if (!b) return;
+  const id = Number(b.dataset.job);
+  let dir = await bjFolderOf(id);
+  try {
+    if (dir && !(await bjAllowed(dir))) dir = null;
+    if (!dir) {
+      $("bjHint").textContent = "Choose the folder this download was going into (files already there are checked and kept).";
+      dir = await bjPick();
+      await bjKeepFolder(id, dir);
+    }
+    $("bjHint").textContent = "";
+    await bjStart(id, dir);
+  } catch (err) {
+    if (err && err.name !== "AbortError") $("bjHint").textContent = `Not continued: ${err.message}`;
+  }
+});
+
+$("bjPause").addEventListener("click", () => { if (BJ) { clearTimeout(BJ.hoursTimer); bjHold(BJ, "paused"); } });
+$("bjResume").addEventListener("click", async () => {
+  if (!BJ) return;
+  try { if (!(await bjAllowed(BJ.dir))) { $("bjHint").textContent = "The browser was not allowed to write in the folder."; return; } }
+  catch (err) { $("bjHint").textContent = err.message; return; }
+  bjGo(BJ);
+});
+$("bjRetry").addEventListener("click", async () => {
+  if (!BJ) return;
+  const run = BJ;
+  try {
+    await bjPost(`/jobs/${run.id}/retry`, {});
+    bjHold(run, "paused");
+    await bjStart(run.id, run.dir);
+  } catch (err) { $("bjHint").textContent = `Not retried: ${err.message}`; }
+});
+$("bjStop").addEventListener("click", async () => {
+  if (!BJ) return;
+  if (!window.confirm("Stop this download? The files already in the folder stay there and count as downloaded.")) return;
+  const run = BJ;
+  bjHold(run, "stopped");
+  try { await bjPost(`/jobs/${run.id}/stop`, {}); } catch (err) { /* shown by the list */ }
+  BJ = null;
+  bjDraw();
+  loadJobs();
+  bulkSoon(200);
+});
+
+window.addEventListener("offline", () => { if (BJ && BJ.state === "running") bjHold(BJ, "offline"); });
+window.addEventListener("online", () => { if (BJ && BJ.state === "offline") bjGo(BJ); });
+window.addEventListener("beforeunload", (e) => {
+  if (BJ && BJ.state === "running") { e.preventDefault(); e.returnValue = ""; }
+});
 
 /* ============================================================
    One patient's history (18 Nov 2026): type the ID, see every visit.
@@ -3515,6 +4049,7 @@ $("lrTable").addEventListener("click", async (e) => {
 
 function startBulk() {
   $("bulkPanel").hidden = false;
+  $("bjPanel").hidden = false;
   $("batchesPanel").hidden = false;
   $("navDownloads").hidden = false;
   $("bEveryoneLabel").hidden = PORTAL.role !== "admin";

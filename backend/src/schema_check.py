@@ -259,6 +259,11 @@ REQUIRED: List[Tuple[str, str, str, str]] = [
      _table("recording_ratings")),
     ("060_v3_recording_review.sql", "recordings", "table recording_listens",
      _table("recording_listens")),
+    # Without it a resumable download cannot keep which files arrived.
+    ("065_v3_resumable_downloads.sql", "recordings", "table portal_batch_parts",
+     _table("portal_batch_parts")),
+    ("065_v3_resumable_downloads.sql", "recordings", "column portal_batches.mode",
+     _column("portal_batches", "mode")),
     ("clinical/001_aims_clinical.sql", "clinical", "table encounters", _table("encounters")),
     # Without it a visit's files are not registered and v_visit_folder is missing.
     ("clinical/006_visit_folder.sql", "clinical", "table visit_objects",

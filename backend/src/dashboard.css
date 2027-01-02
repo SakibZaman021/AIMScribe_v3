@@ -412,6 +412,14 @@ dialog::backdrop { background: rgba(8, 10, 12, .55); }
 .bgo { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
 .bgo button.primary { min-height: 40px; padding: 0 18px; font-weight: 650; }
 .bgo button[disabled] { opacity: .5; cursor: not-allowed; filter: none; }
+/* 2 Jan 2027: downloads into a folder (bulk_jobs.py) */
+.bjhead { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.bnums .bad b { color: var(--bad-ink); }
+#bjNow p { margin: 0; }
+#bjAside:empty, #bjList:empty { display: none; }
+#bjAside td.bjwhy { white-space: normal; color: var(--bad-ink); }
+#bjAside td.wrap, #bjList td.wrap { white-space: normal; word-break: break-all; }
+#bFolderNote { margin: -6px 0 0; }
 
 /* 2 Dec 2026: the Data & Lab page (datalab.py) */
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
