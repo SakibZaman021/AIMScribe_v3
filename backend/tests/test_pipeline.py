@@ -50,8 +50,8 @@ TRANSCRIPT = {"language": "bn", "text": "রোগীর জ্বর তিন 
               "segments": [{"start": 0.0, "end": 2.5, "text": "রোগীর জ্বর তিন দিন"}]}
 NER = {"entities": [{"type": "symptom", "text": "জ্বর", "start": 6, "end": 10}]}
 METRICS = {"scores": {"drug_recall": 0.8, "dose_match": 1.0}}
-# One byte a second (dBFS + 100): a -70 dBFS room and 9 minutes of -20 dBFS speech = grade A
-GOOD_TRACK = bytes([30]) * 60 + bytes([80]) * 540
+# One byte a second (dBFS + 100): 2 minutes of -70 dBFS room, 8 of -20 dBFS speech = grade A
+GOOD_TRACK = bytes([30]) * 120 + bytes([80]) * 480
 SILENT_TRACK = bytes([255]) * 600                   # no signal at all = grade E
 
 
@@ -100,7 +100,7 @@ async def world(dbs, monkeypatch):
 
     async def recording(confirmed=True, seconds=600, track=None):
         """A confirmed, archived recording; by default 10 minutes of clear speech
-        (17 Dec 2026: the lab gets only grade A-D recordings over 2 minutes)."""
+        (2 Jan 2027: the lab gets only grade A-C recordings over 3 minutes)."""
         device = await enrolled_device(dbs.repo)
         sid = await a_session(dbs.repo, device)
         track = GOOD_TRACK if track is None else track
@@ -748,12 +748,12 @@ async def test_a_rejected_review_can_be_handed_back(world):
 
 
 
-async def test_only_recordings_with_sound_over_two_minutes_go_to_the_lab(world):
-    """17 Dec 2026, the owner: grade A-D and more than 2 minutes go to the lab;
+async def test_only_grade_a_to_c_over_three_minutes_go_to_the_lab(world):
+    """2 Jan 2027, the owner: grade A-C and more than 3 minutes go to the lab;
     short or silent ones are skipped with the reason, and never offered."""
     lab = await world.enrol("lab")
     good, _ = await world.recording()
-    short, _ = await world.recording(seconds=110)
+    short, _ = await world.recording(seconds=175)
     silent, _ = await world.recording(track=SILENT_TRACK)
     await pipeline.sweep(force=True)
     async with world.dbs.rec.acquire() as conn:
@@ -761,7 +761,7 @@ async def test_only_recordings_with_sound_over_two_minutes_go_to_the_lab(world):
             "SELECT session_id, state, last_error FROM pipeline_jobs WHERE kind = 'lab' "
             "AND session_id = ANY($1)", [good, short, silent])}
     assert rows[good] == ("ready", None)
-    assert rows[short] == ("skipped", "not sent to the lab: 2 minutes or shorter")
+    assert rows[short] == ("skipped", "not sent to the lab: 3 minutes or shorter")
     assert rows[silent] == ("skipped", "not sent to the lab: grade E (no sound)")
     offered = (await lab.call("POST", "/claim", {"max": 16, "wait": 0})).json()["jobs"]
     sessions = {j["rec"] for j in offered}
@@ -784,7 +784,7 @@ async def test_the_rule_is_applied_once_to_jobs_already_waiting(world):
     async with world.dbs.rec.acquire() as conn:          # became short after it was queued
         await conn.execute("UPDATE sessions SET total_duration_seconds = 90 WHERE session_id = $1", sid)
     skipped = await pipeline.apply_lab_rule_to_waiting()
-    assert skipped == {"not sent to the lab: 2 minutes or shorter": 1}
+    assert skipped == {"not sent to the lab: 3 minutes or shorter": 1}
     async with world.dbs.rec.acquire() as conn:
         assert await conn.fetchval("SELECT state FROM pipeline_jobs WHERE session_id = $1", sid) == "skipped"
 
@@ -794,13 +794,13 @@ def _track(good: int) -> bytes:
     return bytes([30]) * 120 + bytes([80]) * good + bytes([62]) * (480 - good)
 
 
-async def test_the_lab_gets_grade_a_first_then_b_c_d(world):
-    """26 Dec 2026, the owner: all grade A first, then B, then C and D; the
+async def test_the_lab_gets_grade_a_first_then_b_and_c(world):
+    """26 Dec 2026, the owner: all grade A first, then B, then C; the
     oldest first inside a grade, however late a better one came."""
     lab = await world.enrol("lab")
-    tracks = {"D": _track(50), "B": _track(290), "C": _track(150), "A": _track(430)}
+    tracks = {"B": _track(290), "C": _track(150), "A": _track(430)}
     order = []
-    for grade in ("D", "B", "C", "A", "A2", "B2"):
+    for grade in ("C", "B", "A", "A2", "B2"):
         sid, _ = await world.recording(track=tracks[grade[0]])
         await pipeline.sweep(force=True)
         order.append((grade, sid))
@@ -819,7 +819,7 @@ async def test_the_lab_gets_grade_a_first_then_b_c_d(world):
         async with world.dbs.rec.acquire() as conn:      # make room for the next one
             await conn.execute("UPDATE pipeline_jobs SET state = 'done', done_at = now() "
                                "WHERE job_id = $1", jobs[0]["job_id"])
-    assert sent == ["A", "A2", "B", "B2", "C", "D"]
+    assert sent == ["A", "A2", "B", "B2", "C"]
 
 
 async def test_jobs_already_waiting_get_their_grade(world):
@@ -934,3 +934,21 @@ async def test_the_jobs_parked_for_approval_start_again_once(world):
         await conn.execute(sql)
         assert (await conn.fetchval("SELECT next_try_at FROM pipeline_jobs WHERE session_id = $1",
                                     sids[0])).year >= 2098
+
+
+async def test_grade_d_is_not_sent_but_work_waiting_for_approval_stays(world):
+    """2 Jan 2027: new and waiting grade D recordings are set aside; one the lab has
+    already worked keeps its place, so its approved result is not refused."""
+    new, _ = await world.recording(track=_track(50))
+    worked, _ = await world.recording()
+    await pipeline.sweep(force=True)
+    async with world.dbs.rec.acquire() as conn:
+        row = await conn.fetchrow("SELECT state, last_error FROM pipeline_jobs WHERE session_id = $1", new)
+        assert tuple(row) == ("skipped", "not sent to the lab: grade D (little clear speech)")
+        await conn.execute("UPDATE sessions SET total_duration_seconds = 90 WHERE session_id = $1", worked)
+        await conn.execute("UPDATE pipeline_jobs SET waiting_since = now(), last_error = "
+                           "'PreviouslyHeld' WHERE session_id = $1", worked)
+    assert await pipeline.apply_lab_rule_to_waiting() == {}
+    async with world.dbs.rec.acquire() as conn:
+        assert await conn.fetchval("SELECT state FROM pipeline_jobs WHERE session_id = $1",
+                                   worked) == "ready"
