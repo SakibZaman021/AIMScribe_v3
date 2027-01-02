@@ -92,10 +92,11 @@ MAX_ATTEMPTS = 4                             # then parked for a person
 # offered again (it answers at once, without the audio) until the result comes.
 _APPROVAL_WAIT = re.compile(r"^(PreviouslyHeld|ReviewFindings)\b")
 SWEEP_EVERY = 30.0
-# 17 Dec 2026, the owner: the lab gets a recording only when it has sound (speech
-# grade A-D; E is no sound) and lasts more than 2 minutes. The rest is 'skipped'.
-LAB_GRADES = ("A", "B", "C", "D")
-LAB_MIN_SECONDS = 120
+# 2 Jan 2027, the owner: the lab gets a recording only when its speech grade is A, B
+# or C and it lasts more than 3 minutes (17 Dec 2026: A-D and 2). The rest is 'skipped'.
+LAB_GRADES = ("A", "B", "C")
+LAB_MIN_SECONDS = 180
+_NOT_SENT = {"D": "little clear speech", "E": "no sound"}
 SOUND_MAP_WAIT = timedelta(hours=6)           # no sound map by then: sent all the same
 STEPS = {"lab": ("transcript", "ner"), "compare": ("metrics",)}
 ROLE_KIND = {"lab": "lab", "metrics": "compare"}
@@ -490,20 +491,20 @@ def recording_seconds(session: Optional[Dict[str, Any]],
 def lab_skip_reason(seconds: Optional[float], track: Optional[bytes],
                     uploaded_at: Optional[datetime] = None) -> Optional[str]:
     """
-    The owner's rule (17 Dec 2026): None = send it to the lab; "wait" = not known
+    The owner's rule (2 Jan 2027): None = send it to the lab; "wait" = not known
     yet (no length, or no sound map yet); otherwise why it is not sent.
     """
     if seconds is None:
         return "wait"
     if seconds <= LAB_MIN_SECONDS:
-        return "not sent to the lab: 2 minutes or shorter"
+        return f"not sent to the lab: {LAB_MIN_SECONDS // 60} minutes or shorter"
     import usability
     speech = usability.speech(track) if track else None
     if speech is None:
         young = uploaded_at is None or uploaded_at > datetime.now(timezone.utc) - SOUND_MAP_WAIT
         return "wait" if young else None
     if speech["grade"] not in LAB_GRADES:
-        return f"not sent to the lab: grade {speech['grade']} (no sound)"
+        return f"not sent to the lab: grade {speech['grade']} ({_NOT_SENT[speech['grade']]})"
     return None
 
 
@@ -518,12 +519,13 @@ async def apply_lab_rule_to_waiting() -> Dict[str, int]:
     """
     The same rule for lab jobs made before it (waiting, held or failed, not yet
     worked): those that would not be sent now are skipped, and those without a
-    grade get theirs, so the best are sent first. Once per process.
+    grade get theirs, so the best are sent first. Those the lab has worked and is
+    waiting to approve stay: their result only has to arrive. Once per process.
     """
     repo = _repo()
     async with repo._acquire() as conn:
         rows = await conn.fetch("""
-            SELECT j.job_id, j.grade, s.total_duration_seconds, p.start_seconds, p.end_seconds,
+            SELECT j.job_id, j.grade, j.waiting_since, s.total_duration_seconds, p.start_seconds, p.end_seconds,
                    (j.part_no IS NOT NULL) AS is_part, m.track
               FROM pipeline_jobs j JOIN sessions s ON s.session_id = j.session_id
               LEFT JOIN consultation_parts p ON p.session_id = j.session_id
@@ -542,6 +544,8 @@ async def apply_lab_rule_to_waiting() -> Dict[str, int]:
             """, [g[0] for g in grades], [g[1] for g in grades])
         skipped: Dict[str, int] = {}
         for r in rows:
+            if r["waiting_since"] is not None:
+                continue
             part = ({"start_seconds": r["start_seconds"], "end_seconds": r["end_seconds"]}
                     if r["is_part"] else None)
             reason = lab_skip_reason(recording_seconds(
