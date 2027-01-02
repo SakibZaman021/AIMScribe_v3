@@ -477,14 +477,20 @@ async def preview(request: Request,
 
 class BatchRequest(BaseModel):
     hospital_id: Optional[str] = None
-    from_date: str = Field(..., alias="from")
-    to_date: str = Field(..., alias="to")
+    from_date: Optional[str] = Field(None, alias="from")
+    to_date: Optional[str] = Field(None, alias="to")
     doctors: Optional[List[str]] = None
     size: int = Field(200, ge=1, le=10_000)
     # 058: which of a recording's files the batch carries, and lab-finished only
     contents: List[str] = Field(default_factory=lambda: list(CONTENTS), min_length=1,
                                 max_length=4)
     lab_only: bool = False
+    # 2 Jan 2027: exactly these recordings (their IDs, in the order wanted),
+    # instead of everything between two days; from and to are then not needed
+    recordings: Optional[List[str]] = Field(None, max_length=3000)
+
+
+_RECORDING_ID = re.compile(r"[0-9A-HJKMNP-TV-Z]{26}")
 
 
 def _refuse(status: int, message: str):
@@ -508,9 +514,27 @@ async def create_batch(body: BatchRequest, request: Request):
     contents = [c for c in CONTENTS if c in set(body.contents)]
     if not contents or set(body.contents) - set(CONTENTS):
         _refuse(400, "contents: choose from " + ", ".join(CONTENTS))
-    sel = selection_of(body.hospital_id, body.from_date, body.to_date, body.doctors,
-                       body.lab_only)
+    asked = list(dict.fromkeys(x.strip().upper() for x in body.recordings or [] if x.strip()))
+    if body.recordings is not None:
+        if not asked or not all(_RECORDING_ID.fullmatch(x) for x in asked):
+            _refuse(400, "recordings: give the 26-character recording IDs")
+        async with portal._pool().acquire() as conn:
+            span = await conn.fetchrow("""
+                SELECT min(session_date) AS first, max(session_date) AS last
+                  FROM sessions WHERE session_id = ANY($1::text[])
+            """, asked)
+        if span["first"] is None:
+            _refuse(404, "None of these recordings is known.")
+        sel = selection_of(body.hospital_id, span["first"].isoformat(),
+                           span["last"].isoformat(), None, body.lab_only)
+    elif not body.from_date or not body.to_date:
+        _refuse(422, "from and to are needed")
+    else:
+        sel = selection_of(body.hospital_id, body.from_date, body.to_date, body.doctors,
+                           body.lab_only)
     await _may_select(person, sel)
+    key = sel.key if not asked else hashlib.sha256(
+        (sel.key + ",".join(sorted(asked))).encode("utf-8")).hexdigest()
     lim = limits_for(person.role)
     state = window_state(lim.window)
     if not state["open"]:
@@ -543,6 +567,10 @@ async def create_batch(body: BatchRequest, request: Request):
                 size = min(size, left_today)
 
             chosen = await _files(conn, sel)
+            if asked:                     # the list's own order: its first ones first
+                place = {sid: n for n, sid in enumerate(asked)}
+                chosen = sorted((f for f in chosen if f["session_id"] in place),
+                                key=lambda f: (place[f["session_id"]], f["part_no"]))
             mine = await _mine(conn, person.email)
             left = [f for f in chosen if (f["session_id"], f["part_no"]) not in mine]
             if not left:
@@ -554,7 +582,7 @@ async def create_batch(body: BatchRequest, request: Request):
             batch_no = int(await conn.fetchval("""
                 SELECT count(*) FROM portal_batches
                  WHERE email = $1 AND selection_key = $2 AND outcome <> 'abandoned'
-            """, person.email, sel.key)) + 1
+            """, person.email, key)) + 1
             batch = await conn.fetchrow("""
                 INSERT INTO portal_batches
                     (email, hospital_id, date_from, date_to, doctors, selection_key,
@@ -563,7 +591,7 @@ async def create_batch(body: BatchRequest, request: Request):
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
                 RETURNING *
             """, person.email, sel.hospital_id, sel.start, sel.end,
-                list(sel.doctors) if sel.doctors else None, sel.key, batch_no,
+                list(sel.doctors) if sel.doctors else None, key, batch_no,
                 have + 1, have + len(take), len(chosen), len(take),
                 sum(int(f["bytes"] or 0) for f in take),
                 request.client.host if request.client else None, contents, sel.lab_only)
@@ -575,9 +603,14 @@ async def create_batch(body: BatchRequest, request: Request):
     await api_v2._repo().audit(
         event_type="recordings.batch_prepared", actor_type="admin", actor_id=person.email,
         detail={"batch": batch["id"], "batch_no": batch_no, "files": len(take),
-                "selection": sel.describe(), "contents": contents, "first_no": have + 1,
+                "selection": (f"a list of {len(asked)} recordings, " if asked else "")
+                             + sel.describe(), "contents": contents, "first_no": have + 1,
                 "last_no": have + len(take), "of": len(chosen)})
-    return _batch_json(batch)
+    answer = _batch_json(batch)
+    if asked:
+        found = {f["session_id"] for f in chosen}
+        answer["not_available"] = [x for x in asked if x not in found]
+    return answer
 
 
 @router.get("/batches")
@@ -696,7 +729,7 @@ def readme(batch, sel: Selection, files: int) -> str:
         "",
         f"Selection:   {sel.describe()}",
         f"This batch:  recordings {batch['first_no']}-{batch['last_no']} of "
-        f"{batch['selection_total']} in the selection, oldest first ({files} recordings)",
+        f"{batch['selection_total']} in the selection ({files} recordings)",
         f"Prepared for {batch['email']} on {datetime.now().astimezone():%Y-%m-%d %H:%M %Z}",
         "",
         "File names are the archive's own; folders are",
