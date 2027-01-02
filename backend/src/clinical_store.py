@@ -270,14 +270,17 @@ class ClinicalStore:
                 "INSERT INTO patients (patient_id) VALUES ($1) ON CONFLICT DO NOTHING",
                 patient_id)
             return
-        # A known sex is kept; 'unknown' never overwrites one. A real change of
-        # sex fails on the female/male tables' keys and is left for review.
+        # A known sex is kept, whatever a later visit says: 2 Jan 2027, CMED
+        # sent the other sex for 3 of 19,066 patients on a second visit, and
+        # those visits were never filed. The visit keeps the sex CMED sent
+        # (encounter_demographics), the patient keeps the first, and the
+        # Patients page marks the two for review. Only CMED can say which is right.
         await conn.execute("""
             INSERT INTO patients (patient_id, sex, full_name, date_of_birth, phone, address)
             VALUES ($1,$2,$3,$4,$5,$6)
             ON CONFLICT (patient_id) DO UPDATE SET
-                sex = CASE WHEN EXCLUDED.sex = 'unknown' THEN patients.sex
-                           ELSE EXCLUDED.sex END,
+                sex = CASE WHEN patients.sex = 'unknown' THEN EXCLUDED.sex
+                           ELSE patients.sex END,
                 full_name = COALESCE(EXCLUDED.full_name, patients.full_name),
                 date_of_birth = COALESCE(EXCLUDED.date_of_birth, patients.date_of_birth),
                 phone = COALESCE(EXCLUDED.phone, patients.phone),
@@ -353,8 +356,15 @@ class ClinicalStore:
                  p.notes, json.dumps(p.other, ensure_ascii=False))
 
         # One row in the table for the patient's sex; the database refuses the
-        # other (SRS-DBA-06). The fields themselves are OD-15.
-        if d.sex in ("female", "male"):
+        # other (SRS-DBA-06), so a visit sent with the other sex gets no row
+        # here: what CMED sent stays whole in intake_records. The fields
+        # themselves are OD-15.
+        saved = await conn.fetchval("SELECT sex FROM patients WHERE patient_id = $1",
+                                    row["patient_id"])
+        if d.sex in ("female", "male") and d.sex != saved:
+            logger.warning("Clinical record %s: CMED sent another sex than the one saved for "
+                           "this patient; filed as sent, for review", row["id"])
+        elif d.sex in ("female", "male"):
             table = f"{d.sex}_details"
             details = info.female_details if d.sex == "female" else info.male_details
             await conn.execute(f"""

@@ -1023,12 +1023,29 @@ async def patient_history(patient_ref: str, request: Request,
         rows = {name: [dict(r) for r in await conn.fetch(
                     f"SELECT * FROM by_visit.{name} WHERE patient_id = $1", patient_id)]
                 for name in _PATIENT_VIEWS}
+        # 2 Jan 2027: the sex CMED sent for each visit. by_visit.demographics
+        # shows the patient's latest on every visit, which hides a disagreement.
+        saved_sex = await conn.fetchval(
+            "SELECT sex FROM patients WHERE patient_id = $1", patient_id)
+        sent_sex = {r["visit_key"]: r["sex"] for r in await conn.fetch("""
+            SELECT v.visit_key, d.sex
+              FROM public.visit_index v
+              JOIN encounters e ON e.patient_id = v.patient_id AND e.source = 'live'
+                               AND e.cmed_hospital_id = v.cmed_clinic_code
+                               AND e.start_time::timestamptz = v.starts_at
+              JOIN encounter_demographics d ON d.encounter_id = e.encounter_id
+             WHERE v.patient_id = $1 AND d.sex IN ('female', 'male')
+        """, patient_id)}
 
     visible = None if not isinstance(scope, list) else set(scope)
     visits: List[Dict[str, Any]] = []
+    other_sex: List[Dict[str, Any]] = []         # visits sent with another sex than the saved
     for v in rows["overview"]:
         if visible is not None and v.get("clinic") not in visible:
             continue
+        sent = sent_sex.get(v["visit_key"])
+        if sent and saved_sex in ("female", "male") and sent != saved_sex:
+            other_sex.append({"visit_date": _plain(v.get("visit_date")), "sex": sent})
         if only_visit is not None and v.get("visit_id") != only_visit:
             continue
         key = v["visit_key"]
@@ -1036,6 +1053,7 @@ async def patient_history(patient_ref: str, request: Request,
         presc = next((d for d in rows["prescription"] if d["visit_key"] == key), None)
         visits.append({
             **{k: _plain(val) for k, val in v.items()},
+            "sex_sent": sent_sex.get(key),
             "demographics": {k: _plain(val) for k, val in demo.items()} if demo else None,
             "prescription": {k: _plain(val) for k, val in presc.items()} if presc else None,
             "medicines": [{k: _plain(val) for k, val in m.items()}
@@ -1089,6 +1107,8 @@ async def patient_history(patient_ref: str, request: Request,
     return {"query": ref, "found": True, "visit_id": only_visit,
             "visit_found": None if only_visit is None else bool(visits),
             "patient": {k: _plain(val) for k, val in people[0].items()} if people else None,
+            # None, or the saved sex and the visits CMED sent with the other one.
+            "sex_check": {"saved": saved_sex, "visits": other_sex} if other_sex else None,
             "visits": visits}
 
 
