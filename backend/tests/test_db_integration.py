@@ -2271,6 +2271,47 @@ def _zip_of(response):
     return z, rows
 
 
+async def test_a_zip_of_a_list_holds_exactly_the_list_in_its_order(dbs, monkeypatch):
+    """2 Jan 2027: the owner's list of problem recordings, across days and doctors."""
+    import httpx
+    made = [await _bulk_recording(dbs, f"PLIST{n}", doc, day, n) for n, (doc, day) in enumerate(
+        [("DRLISTA", date(2026, 7, 1)), ("DRLISTB", date(2026, 7, 1)),
+         ("DRLISTA", date(2026, 7, 9)), ("DRLISTB", date(2026, 7, 9))])]
+    wanted = [made[3], made[0], made[2]]            # not made[1]; the newest is first
+    unknown = "01ZZZZZZZZZZZZZZZZZZZZZZZZ"
+
+    def worker(request):
+        body = _wav_for(json.loads(request.content)["expect"]["session_id"])
+        return httpx.Response(200, content=body, headers={"Content-Length": str(len(body))})
+
+    who, H = {"value": ""}, {"X-AIMS-Portal": "1"}
+    url = "/api/v2/dashboard/bulk/batches"
+    async with _bulk_app(dbs, monkeypatch, who, worker) as client:
+        await _researcher(client, who, "list@uni.example")
+        body = {"hospital_id": "HOSP003", "recordings": [*wanted, unknown, wanted[0]],
+                "size": 2, "contents": ["audio"]}
+        got = []
+        for no, expect in ((1, wanted[:2]), (2, wanted[2:])):
+            batch = (await client.post(url, json=body, headers=H)).json()
+            assert (batch["batch_no"], batch["files"], batch["selection_total"]) == (
+                no, len(expect), 3)
+            assert batch["not_available"] == [unknown]
+            z, rows = _zip_of(await client.get(batch["url"]))
+            assert [(r["session_id"], r["status"]) for r in rows] == [(x, "OK") for x in expect]
+            got += [z.read(r["file"]) for r in rows]
+        assert got == [_wav_for(x) for x in wanted]
+        assert (await client.post(url, json=body, headers=H)).status_code == 409      # all there
+        for bad in ([], ["x"], ["' OR 1=1 --"]):
+            assert (await client.post(url, json={**body, "recordings": bad}, headers=H)
+                    ).status_code == 400
+        assert (await client.post(url, json={**body, "recordings": [unknown]}, headers=H)
+                ).status_code == 404
+        # A researcher still names one of their hospitals, and days are needed without a list.
+        assert (await client.post(url, json={"recordings": wanted}, headers=H)).status_code == 403
+        assert (await client.post(url, json={"hospital_id": "HOSP003"}, headers=H)
+                ).status_code == 422
+
+
 async def test_batches_hand_out_a_selection_without_repeats_or_gaps(dbs, monkeypatch):
     import httpx
     d1, d2 = date(2026, 8, 1), date(2026, 8, 2)

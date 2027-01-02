@@ -3082,6 +3082,32 @@ $("bGo").addEventListener("click", async () => {
   }
 });
 
+/* 2 Jan 2027: exactly the recordings of a list (the IDs pasted from a
+   spreadsheet), the next of them this person does not have yet. */
+function listedIds() {
+  return Array.from(new Set($("bList").value.toUpperCase().match(/\b[0-9A-HJKMNP-TV-Z]{26}\b/g) || []));
+}
+$("bList").addEventListener("input", () => {
+  const n = listedIds().length;
+  $("bListGo").disabled = !n;
+  $("bListMsg").textContent = n ? `${num(n)} recordings in the list.` : "No recording ID found in this text.";
+});
+$("bListGo").addEventListener("click", async () => {
+  const go = $("bListGo"), ids = listedIds();
+  go.disabled = true;
+  $("bListMsg").textContent = "Preparing the ZIP…";
+  try {
+    const batch = await bulkCall("POST", "/batches", null, {
+      recordings: ids, size: Number($("bSize").value) || 50, contents: bulkContents() });
+    const missing = (batch.not_available || []).length;
+    await startZip(batch);
+    $("bListMsg").textContent = `Recordings ${num(batch.first_no)}–${num(batch.last_no)} of ${num(batch.selection_total)}, about ${size(batch.bytes_estimate)}.`
+      + (missing ? ` ${num(missing)} of the list cannot be downloaded.` : "")
+      + " When it has finished, press again for the next ones.";
+  } catch (err) { $("bListMsg").textContent = `Not started: ${err.message}`; }
+  go.disabled = false;
+});
+
 /* The browser saves the ZIP itself; this page only watches the batch. Asked
    first whether it may start, so a refusal is said here, not on a bare page. */
 async function startZip(batch) {
