@@ -11,6 +11,8 @@ import io
 import json
 import os
 import sys
+import wave
+import time
 import tempfile
 from pathlib import Path
 
@@ -659,3 +661,74 @@ def test_a_complete_consultation_is_still_delivered(tmp_path):
     agent.Job(FakeServer(inputs=full), a_job(job_id="cmp_" + "8" * 32), "metrics",
               agent.Deliverer(inbox), work, None).run()
     assert len([p for p in inbox.rglob("*") if p.is_file()]) == 3
+
+
+# --- 2 Jan 2027: a model that hangs never stops the lab ---
+
+def _hanging_job(tmp_path, script):
+    private, public = pipeline_seal.new_box_key()
+    job = a_job()
+    server = FakeServer(b"".join(pipeline_seal.seal([AUDIO], len(AUDIO), public, job["job_id"])))
+    model = tmp_path / "hang.py"
+    model.write_text(script, encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    return server, agent.Job(server, job, "lab", f'"{sys.executable}" "{model}"', work, private), work
+
+
+def test_a_stuck_model_is_stopped_with_all_it_started_and_reported(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent, "time_limit", lambda wav: 3)
+    beat = tmp_path / "beat"
+    child = f"import time\nwhile True:\n    open(r'{beat}', 'w').write(str(time.time()))\n    time.sleep(0.1)"
+    server, job, work = _hanging_job(tmp_path, (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+        "print('waiting for the NER model', file=sys.stderr, flush=True)\n"
+        "time.sleep(600)\n"))
+    started = time.monotonic()
+    job.run()
+    assert time.monotonic() - started < 30
+    method, path, payload, _ = server.calls[-1]
+    assert path.endswith("/fail") and payload["reason"].startswith("model stuck")
+    assert "waiting for the NER model" in payload["reason"]
+    assert not any("/results/" in c[1] for c in server.calls) and list(work.iterdir()) == []
+    time.sleep(0.5)
+    last = beat.read_text()
+    time.sleep(0.6)
+    assert beat.read_text() == last                       # what it started is stopped too
+
+
+def test_a_model_that_asks_a_question_does_not_wait_for_ever(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent, "time_limit", lambda wav: 20)
+    server, job, _ = _hanging_job(tmp_path, "input('Approve? ')\n")
+    job.run()
+    assert server.calls[-1][1].endswith("/fail")
+    assert "command exited 1" in server.calls[-1][2]["reason"]
+
+
+def test_the_model_is_stopped_when_the_server_took_the_job_back(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent, "LEASE_EVERY", 0.5)
+    server, job, _ = _hanging_job(tmp_path, "import time\ntime.sleep(600)\n")
+    answer = server.call
+
+    def call(method, path, payload=None, **kw):
+        if path.endswith("/lease"):
+            raise RuntimeError(f"{method} {path}: 409 this machine does not hold the job")
+        return answer(method, path, payload, **kw)
+    server.call = call
+    started = time.monotonic()
+    job.run()
+    assert time.monotonic() - started < 20
+    assert "back to the queue" in server.calls[-1][2]["reason"]
+
+
+def test_the_time_limit_grows_with_the_recording(tmp_path):
+    wav = tmp_path / "a.wav"
+    with wave.open(str(wav), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(8000)
+        out.writeframes(b"\0\0" * 8000 * 60)
+    assert agent.time_limit(wav) == 900 + 2 * 60
+    (tmp_path / "b.wav").write_bytes(b"not a wav")
+    assert agent.time_limit(tmp_path / "b.wav") == 900 + 2 * 1800

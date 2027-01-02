@@ -85,11 +85,13 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import wave
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional, Tuple
 from urllib.parse import urlsplit
@@ -109,7 +111,8 @@ PASSPHRASE_ENV = "AIMS_AGENT_PASSPHRASE"
 CREDENTIAL = "agent-passphrase"
 PREFIX = "/api/v2/pipeline"
 LEASE_EVERY = 600                     # seconds; the server's lease is 30 minutes
-COMMAND_TIMEOUT = 3 * 3600
+COMMAND_TIMEOUT = 3 * 3600             # the metrics model; a lab model has time_limit()
+LIMIT_SECONDS, LIMIT_TIMES = 900, 2    # 15 minutes, plus twice the recording's length
 log = logging.getLogger("aimscribe-agent")
 
 
@@ -257,6 +260,42 @@ class Server:
         return response
 
 
+def time_limit(wav: Path) -> float:
+    """
+    How long a lab model may take for this recording (2 Jan 2027). A model that hangs
+    never ends by itself, and one hung recording stopped the whole lab for a day; the
+    usual time is 2 minutes and the longest seen 11.
+    """
+    try:
+        with wave.open(str(wav), "rb") as audio:
+            seconds = audio.getnframes() / float(audio.getframerate() or 1)
+    except (wave.Error, EOFError, OSError):
+        seconds = 1800.0                         # not readable here: a long recording's time
+    return min(LIMIT_SECONDS + LIMIT_TIMES * seconds, COMMAND_TIMEOUT)
+
+
+def _stop_all(process: subprocess.Popen) -> None:
+    """Stop the command and everything it started (a model server it left behind too)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                           capture_output=True, timeout=30)
+        else:
+            os.killpg(process.pid, signal.SIGKILL)       # its own group: see Popen below
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if process.poll() is None:
+        process.kill()
+    process.wait(timeout=30)
+
+
+def _last_words(path: Path, size: int = 300) -> str:
+    try:
+        return path.read_bytes()[-4 * size:].decode("utf-8", "replace").strip()[-size:]
+    except OSError:
+        return ""
+
+
 def _split(command: str):
     """The command line as arguments; on Windows, quoted paths lose their quotes."""
     if os.name != "nt":
@@ -359,16 +398,17 @@ class ModelService:
         return self._answer(self.http.get(self.url + self.paths["model"], headers=self.headers,
                                           timeout=30), "model")
 
-    def transcribe(self, wav: Path) -> Dict[str, Any]:
+    def transcribe(self, wav: Path, timeout: float = COMMAND_TIMEOUT) -> Dict[str, Any]:
         with open(wav, "rb") as handle:
             return self._answer(self.http.post(
                 self.url + self.paths["transcribe"], headers=self.headers,
                 files={"audio": (wav.name, handle, "audio/wav")},   # the archive name
-                data={"language": "bn"}, timeout=COMMAND_TIMEOUT), "transcribe")
+                data={"language": "bn"}, timeout=timeout), "transcribe")
 
-    def ner(self, transcript: Dict[str, Any]) -> Dict[str, Any]:
+    def ner(self, transcript: Dict[str, Any],
+            timeout: float = COMMAND_TIMEOUT) -> Dict[str, Any]:
         return self._answer(self.http.post(
-            self.url + self.paths["ner"], headers=self.headers, timeout=COMMAND_TIMEOUT,
+            self.url + self.paths["ner"], headers=self.headers, timeout=timeout,
             json={"language": transcript.get("language", "bn"), "text": transcript.get("text", ""),
                   "segments": transcript.get("segments", [])}), "ner")
 
@@ -410,6 +450,7 @@ class Job:
         self.name = archive_name(job)
         self.dir = Path(tempfile.mkdtemp(prefix=f"{self.id}_", dir=work))
         self.done = threading.Event()
+        self.lost = threading.Event()          # the server gave the job back to the queue
 
     def _keep_lease(self) -> None:
         while not self.done.wait(LEASE_EVERY):
@@ -417,6 +458,8 @@ class Job:
                 self.server.call("POST", f"/jobs/{self.id}/lease", {"ticket": self.ticket})
             except Exception as exc:
                 log.warning("Lease of %s not extended: %s", self.id, exc)
+                if "/lease: 409 " in str(exc):
+                    self.lost.set()            # its result would be refused: stop the model
 
     def run(self) -> None:
         threading.Thread(target=self._keep_lease, daemon=True).start()
@@ -437,17 +480,35 @@ class Job:
             self.done.set()
             shutil.rmtree(self.dir, ignore_errors=True)     # no audio is ever kept
 
-    def _run_command(self, *args: str) -> Dict[str, Any]:
+    def _run_command(self, *args: str, limit: float = COMMAND_TIMEOUT) -> Dict[str, Any]:
         out = self.dir / "out"
         out.mkdir()
         argv = _split(self.command) + list(args) + ["--out", str(out)]
         env = {**os.environ, "AIMS_ARCHIVE_NAME": self.name,
                "AIMS_ARCHIVE_FOLDER": str((self.job.get("keep_as") or {}).get("folder") or "")}
-        finished = subprocess.run(argv, cwd=self.dir, timeout=COMMAND_TIMEOUT, env=env,
-                                  capture_output=True, text=True)
-        if finished.returncode != 0:
-            raise RuntimeError(f"command exited {finished.returncode}: "
-                               f"{(finished.stderr or '')[-300:]}")
+        # Into files, not pipes: a pipe stays open while anything the model started lives.
+        # No keyboard: a command that asks a question gets "end of input", not a wait for ever.
+        said, started = self.dir / "stderr.txt", time.monotonic()
+        with open(said, "wb") as errors:
+            process = subprocess.Popen(argv, cwd=self.dir, env=env, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=errors,
+                                       start_new_session=os.name != "nt")
+            while True:
+                try:
+                    process.wait(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if self.lost.is_set():
+                    _stop_all(process)
+                    raise RuntimeError("stopped: the server gave this job back to the queue")
+                if time.monotonic() - started > limit:
+                    _stop_all(process)
+                    raise RuntimeError(f"model stuck: stopped after {limit / 60:.0f} minutes "
+                                       f"without finishing. Last words: "
+                                       f"{_last_words(said) or '(none)'}")
+        if process.returncode != 0:
+            raise RuntimeError(f"command exited {process.returncode}: {_last_words(said)}")
         model = json.loads((out / "model.json").read_text(encoding="utf-8"))
         return {"out": out, "model": model}
 
@@ -479,18 +540,19 @@ class Job:
         if digest.hexdigest() != self.job["audio_sha256"]:
             raise RuntimeError("the audio is not the archived recording (hash mismatch)")
         self._keep("wav", path=wav, sha256=digest.hexdigest())   # before anything can fail
+        limit = time_limit(wav)
         if isinstance(self.command, ModelService):
             service = self.command
             model = service.model()
-            transcript = service.transcribe(wav)
+            transcript = service.transcribe(wav, timeout=limit)
             wav.unlink()
             self._post("transcript", transcript, model, audio_sha256=digest.hexdigest())
             self._keep("transcript.json", data=transcript)
-            ner = service.ner(transcript)
+            ner = service.ner(transcript, timeout=limit)
             self._post("ner", ner, model, audio_sha256=digest.hexdigest())
             self._keep("ner.json", data=ner)
             return
-        ran = self._run_command("--audio", str(wav))
+        ran = self._run_command("--audio", str(wav), limit=limit)
         wav.unlink()                                       # not needed past this point
         for kind in ("transcript", "ner"):
             data = json.loads((ran["out"] / f"{kind}.json").read_text(encoding="utf-8"))
